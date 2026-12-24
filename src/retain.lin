@@ -1,0 +1,109 @@
+//! Thread-safe bounded MQTT Retained Message store.
+
+import mqtt
+import std.sync
+
+/// A retained MQTT message stored for delivery to future matching subscribers.
+pub struct RetainedMessage {
+	pub topic: String
+	pub payload: List[U8]
+	pub qos: mqtt.QoS
+	pub properties: List[mqtt.Property]
+}
+
+struct RetainState {
+	entries: Map[String, RetainedMessage]
+	maxMessages: I64
+	maxPayloadBytes: I64
+}
+
+fun CloneBytes(src: List[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(src.Len())
+	if src.Len() > 0 {
+		out.AppendSlice(src.AsSlice())
+	}
+	out
+}
+
+fun CloneProps(src: List[mqtt.Property]) -> List[mqtt.Property] {
+	let out = List[mqtt.Property].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+/// Bounded in-memory retain store enforcing count and per-message payload limits.
+pub struct RetainStore {
+	state: Mutex[RetainState]
+}
+
+def RetainStore {
+	/// Creates a `RetainStore` with hard limits on entry count and payload size.
+	pub fun New(maxMessages: I64, maxPayloadBytes: I64) -> RetainStore {
+		let maxM = if maxMessages >= 0 { maxMessages } else { 0 }
+		let maxP = if maxPayloadBytes >= 0 { maxPayloadBytes } else { 0 }
+		RetainStore{
+			state: Mutex[RetainState].New(RetainState{
+				entries: Map[String, RetainedMessage].New()
+				maxMessages: maxM
+				maxPayloadBytes: maxP
+			})
+		}
+	}
+
+	/// Stores or deletes a retained message.
+	///
+	/// An empty payload deletes any existing retained message for `topic`.
+	pub fun Set(self, topic: String, payload: List[U8], qos: mqtt.QoS, properties: List[mqtt.Property]) -> Unit ! BrokerError {
+		self.state.With((st) => {
+			if payload.Len() == 0 {
+				_ = (*st).entries.Delete(topic)
+				return .Ok(.())
+			}
+			if payload.Len() > (*st).maxPayloadBytes {
+				return .Err(BrokerError.LimitExceeded("retained payload exceeds maxRetainPayloadBytes"))
+			}
+			if !(*st).entries.Has(topic) && (*st).entries.Len() >= (*st).maxMessages {
+				return .Err(BrokerError.LimitExceeded("retained message store reached maxRetainedMessages"))
+			}
+			(*st).entries.Set(topic, RetainedMessage{
+				topic: topic
+				payload: CloneBytes(payload)
+				qos: qos
+				properties: CloneProps(properties)
+			})
+			.Ok(.())
+		})
+	}
+
+	/// Returns snapshots of all retained messages matching `filter` (with `$SYS` isolation).
+	pub fun MatchFilter(self, filter: String) -> List[RetainedMessage] {
+		self.state.With((st) => {
+			let out = List[RetainedMessage].New()
+			for topic, msg in (*st).entries {
+				if TopicMatchesFilter(topic, filter) {
+					out.Push(RetainedMessage{
+						topic: msg.topic
+						payload: CloneBytes(msg.payload)
+						qos: msg.qos
+						properties: CloneProps(msg.properties)
+					})
+				}
+			}
+			out
+		})
+	}
+
+	/// Returns the number of currently stored retained messages.
+	pub fun Count(self) -> I64 {
+		self.state.With((st) => (*st).entries.Len())
+	}
+
+	/// Removes all retained messages.
+	pub fun Clear(self) {
+		self.state.With((st) => { (*st).entries.Clear() })
+	}
+}

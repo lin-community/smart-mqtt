@@ -1,0 +1,399 @@
+//! Thread-safe MQTT topic wildcard subscription trie (`+`, `#`, `$SYS` isolation,
+//! per-client QoS-upgrading deduplication, and empty-branch pruning).
+
+import std.sync
+
+/// A deduplicated matched subscriber with its highest effective granted QoS.
+pub struct SubscriberEntry {
+	pub sessionId: I64
+	pub qos: U8
+}
+
+/// Splits an MQTT topic name or filter on `/`, preserving empty levels.
+pub fun SplitTopicLevels(topic: String) -> List[String] {
+	let levels = List[String].New()
+	let n = topic.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		if topic.ByteAt(i) == b'/' {
+			levels.Push(String.FromBytes(topic.Bytes()[start..i]))
+			start = i + 1
+		}
+		i += 1
+	}
+	levels.Push(String.FromBytes(topic.Bytes()[start..n]))
+	levels
+}
+
+/// Validates an MQTT Publish Topic Name (no wildcards `+`/`#`, no NUL, bounded size & depth).
+pub fun ValidateTopicName(topic: String, maxBytes: I64, maxLevels: I64) -> Unit ! BrokerError {
+	let n = topic.Len()
+	if n == 0 {
+		return .Err(BrokerError.InvalidTopic("topic name must not be empty"))
+	}
+	if maxBytes > 0 && n > maxBytes {
+		return .Err(BrokerError.LimitExceeded("topic name exceeds maxTopicBytes"))
+	}
+	var levels: I64 = 1
+	var i: I64 = 0
+	for i < n {
+		let b = topic.ByteAt(i)
+		if b == 0u8 {
+			return .Err(BrokerError.InvalidTopic("topic name must not contain NUL byte"))
+		}
+		if b == b'+' || b == b'#' {
+			return .Err(BrokerError.InvalidTopic("publish topic name must not contain wildcards"))
+		}
+		if b == b'/' {
+			levels += 1
+			if maxLevels > 0 && levels > maxLevels {
+				return .Err(BrokerError.LimitExceeded("topic name exceeds maxTopicLevels"))
+			}
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates an MQTT Subscribe/Unsubscribe Topic Filter per OASIS MQTT 3.1.1 §4.7.1.
+pub fun ValidateTopicFilter(filter: String, maxBytes: I64, maxLevels: I64) -> Unit ! BrokerError {
+	let n = filter.Len()
+	if n == 0 {
+		return .Err(BrokerError.InvalidTopic("topic filter must not be empty"))
+	}
+	if maxBytes > 0 && n > maxBytes {
+		return .Err(BrokerError.LimitExceeded("topic filter exceeds maxTopicBytes"))
+	}
+	var i: I64 = 0
+	for i < n {
+		if filter.ByteAt(i) == 0u8 {
+			return .Err(BrokerError.InvalidTopic("topic filter must not contain NUL byte"))
+		}
+		i += 1
+	}
+	let levels = SplitTopicLevels(filter)
+	if maxLevels > 0 && levels.Len() > maxLevels {
+		return .Err(BrokerError.LimitExceeded("topic filter exceeds maxTopicLevels"))
+	}
+	var li: I64 = 0
+	for li < levels.Len() {
+		let seg = levels[li]
+		var hasPlus = false
+		var hasHash = false
+		var j: I64 = 0
+		for j < seg.Len() {
+			let b = seg.ByteAt(j)
+			if b == b'+' {
+				hasPlus = true
+			}
+			if b == b'#' {
+				hasHash = true
+			}
+			j += 1
+		}
+		if hasPlus && seg.Len() != 1 {
+			return .Err(BrokerError.InvalidTopic("single-level wildcard '+' must occupy an entire level"))
+		}
+		if hasHash {
+			if seg.Len() != 1 || li != levels.Len() - 1 {
+				return .Err(BrokerError.InvalidTopic("multi-level wildcard '#' must be alone in the last level"))
+			}
+		}
+		li += 1
+	}
+	.Ok(.())
+}
+
+/// Checks whether a concrete `topic` matches `filter`, enforcing MQTT-4.7.2-1 `$SYS` isolation.
+pub fun TopicMatchesFilter(topic: String, filter: String) -> Bool {
+	let tLevels = SplitTopicLevels(topic)
+	let fLevels = SplitTopicLevels(filter)
+	if tLevels.Len() == 0 || fLevels.Len() == 0 { return false }
+
+	let topicIsSys = tLevels[0].Len() > 0 && tLevels[0].ByteAt(0) == b'$'
+	let filterIsSys = fLevels[0].Len() > 0 && fLevels[0].ByteAt(0) == b'$'
+	// MQTT-4.7.2-1: leading `+` or `#` MUST NOT match `$`-prefixed topics.
+	if topicIsSys && !filterIsSys { return false }
+
+	var ti: I64 = 0
+	var fi: I64 = 0
+	for fi < fLevels.Len() {
+		let fseg = fLevels[fi]
+		if fseg == "#" { return true }
+		if ti >= tLevels.Len() { return false }
+		if fseg != "+" && fseg != tLevels[ti] { return false }
+		ti += 1
+		fi += 1
+	}
+	ti == tLevels.Len()
+}
+
+struct TrieNode {
+	children: Map[String, ^TrieNode]
+	singleWild: ?^TrieNode
+	subs: Map[I64, U8]
+	multiSubs: Map[I64, U8]
+}
+
+def TrieNode {
+	fun New() -> ^TrieNode {
+		box TrieNode{
+			children: Map[String, ^TrieNode].New()
+			singleWild: .None
+			subs: Map[I64, U8].New()
+			multiSubs: Map[I64, U8].New()
+		}
+	}
+
+	fun IsEmpty(self) -> Bool {
+		let hasSingle = match self.singleWild {
+			.Some(_) => true
+			.None => false
+		}
+		!hasSingle && self.children.Len() == 0 && self.subs.Len() == 0 && self.multiSubs.Len() == 0
+	}
+}
+
+struct TrieState {
+	root: ^TrieNode
+	byClient: Map[I64, Map[String, U8]]
+	nodeCount: I64
+	subCount: I64
+}
+
+fun RecordBest(best: Map[I64, U8], sid: I64, qos: U8) {
+	match best.Get(sid) {
+		.Some(prev) => {
+			if qos > prev {
+				best.Set(sid, qos)
+			}
+		}
+		.None => best.Set(sid, qos)
+	}
+}
+
+fun CollectSubs(node: ^TrieNode, best: Map[I64, U8]) {
+	for sid, qos in (*node).subs {
+		RecordBest(best, sid, qos)
+	}
+}
+
+fun CollectMultiSubs(node: ^TrieNode, best: Map[I64, U8]) {
+	for sid, qos in (*node).multiSubs {
+		RecordBest(best, sid, qos)
+	}
+}
+
+fun MatchNode(node: ^TrieNode, levels: List[String], depth: I64, best: Map[I64, U8]) {
+	let isSysAtRoot = depth == 0 && levels[0].Len() > 0 && levels[0].ByteAt(0) == b'$'
+	if !isSysAtRoot {
+		CollectMultiSubs(node, best)
+	}
+	if depth == levels.Len() {
+		CollectSubs(node, best)
+		return
+	}
+	let seg = levels[depth]
+	match (*node).children.Get(seg) {
+		.Some(child) => MatchNode(child, levels, depth + 1, best)
+		.None => {}
+	}
+	if !isSysAtRoot {
+		match (*node).singleWild {
+			.Some(wild) => MatchNode(wild, levels, depth + 1, best)
+			.None => {}
+		}
+	}
+}
+
+fun RemoveFromTrie(state: ^TrieState, node: ^TrieNode, levels: List[String], depth: I64, sid: I64) -> Bool {
+	if depth == levels.Len() {
+		let deleted = (*node).subs.Delete(sid)
+		if deleted {
+			(*state).subCount -= 1
+		}
+		return deleted
+	}
+	let seg = levels[depth]
+	if seg == "#" {
+		let deleted = (*node).multiSubs.Delete(sid)
+		if deleted {
+			(*state).subCount -= 1
+		}
+		return deleted
+	}
+	if seg == "+" {
+		match (*node).singleWild {
+			.Some(wild) => {
+				let deleted = RemoveFromTrie(state, wild, levels, depth + 1, sid)
+				if (*wild).IsEmpty() {
+					(*node).singleWild = .None
+					(*state).nodeCount -= 1
+				}
+				deleted
+			}
+			.None => false
+		}
+	} else {
+		match (*node).children.Get(seg) {
+			.Some(child) => {
+				let deleted = RemoveFromTrie(state, child, levels, depth + 1, sid)
+				if (*child).IsEmpty() {
+					_ = (*node).children.Delete(seg)
+					(*state).nodeCount -= 1
+				}
+				deleted
+			}
+			.None => false
+		}
+	}
+}
+
+/// Thread-safe MQTT topic wildcard subscription tree.
+pub struct TopicTrie {
+	state: Mutex[TrieState]
+}
+
+def TopicTrie {
+	/// Creates an empty `TopicTrie`.
+	pub fun New() -> TopicTrie {
+		let st = TrieState{
+			root: TrieNode.New()
+			byClient: Map[I64, Map[String, U8]].New()
+			nodeCount: 0
+			subCount: 0
+		}
+		TopicTrie{ state: Mutex[TrieState].New(st) }
+	}
+
+	/// Adds or updates a client subscription for `filter` at `qos`.
+	///
+	/// Enforces `maxSubsPerClient` only when inserting a new filter for `sessionId`.
+	pub fun Subscribe(self, sessionId: I64, filter: String, qos: U8, maxSubsPerClient: I64) -> Unit ! BrokerError {
+		let levels = SplitTopicLevels(filter)
+		self.state.With((st) => {
+			let clientSubs = match (*st).byClient.Get(sessionId) {
+				.Some(m) => m
+				.None => {
+					let m = Map[String, U8].New()
+					(*st).byClient.Set(sessionId, m)
+					m
+				}
+			}
+			let already = clientSubs.Has(filter)
+			if !already && maxSubsPerClient > 0 && clientSubs.Len() >= maxSubsPerClient {
+				return .Err(BrokerError.LimitExceeded("client exceeded maxSubscriptionsPerClient"))
+			}
+			clientSubs.Set(filter, qos)
+
+			var cur = (*st).root
+			var i: I64 = 0
+			for i < levels.Len() {
+				let seg = levels[i]
+				if seg == "#" {
+					let existed = (*cur).multiSubs.Has(sessionId)
+					(*cur).multiSubs.Set(sessionId, qos)
+					if !existed {
+						(*st).subCount += 1
+					}
+					return .Ok(.())
+				}
+				if seg == "+" {
+					cur = match (*cur).singleWild {
+						.Some(n) => n
+						.None => {
+							let n = TrieNode.New()
+							(*cur).singleWild = .Some(n)
+							(*st).nodeCount += 1
+							n
+						}
+					}
+				} else {
+					cur = match (*cur).children.Get(seg) {
+						.Some(n) => n
+						.None => {
+							let n = TrieNode.New()
+							(*cur).children.Set(seg, n)
+							(*st).nodeCount += 1
+							n
+						}
+					}
+				}
+				i += 1
+			}
+			let existed = (*cur).subs.Has(sessionId)
+			(*cur).subs.Set(sessionId, qos)
+			if !existed {
+				(*st).subCount += 1
+			}
+			.Ok(.())
+		})
+	}
+
+	/// Removes a client's subscription to `filter` and prunes empty trie branches.
+	pub fun Unsubscribe(self, sessionId: I64, filter: String) -> Bool {
+		let levels = SplitTopicLevels(filter)
+		self.state.With((st) => {
+			match (*st).byClient.Get(sessionId) {
+				.Some(m) => {
+					_ = m.Delete(filter)
+					if m.Len() == 0 {
+						_ = (*st).byClient.Delete(sessionId)
+					}
+				}
+				.None => return false
+			}
+			RemoveFromTrie(st, (*st).root, levels, 0, sessionId)
+		})
+	}
+
+	/// Removes all subscriptions owned by `sessionId` and prunes empty trie branches.
+	pub fun RemoveClient(self, sessionId: I64) {
+		self.state.With((st) => {
+			let filters = match (*st).byClient.Get(sessionId) {
+				.Some(m) => {
+					let out = List[String].WithCapacity(m.Len())
+					for f, _ in m {
+						out.Push(f)
+					}
+					out
+				}
+				.None => return
+			}
+			_ = (*st).byClient.Delete(sessionId)
+			var i: I64 = 0
+			for i < filters.Len() {
+				let levels = SplitTopicLevels(filters[i])
+				_ = RemoveFromTrie(st, (*st).root, levels, 0, sessionId)
+				i += 1
+			}
+		})
+	}
+
+	/// Matches a concrete publish `topic` against all subscriptions.
+	///
+	/// Deduplicates by `sessionId` and keeps the highest matched QoS for each client.
+	pub fun Match(self, topic: String) -> List[SubscriberEntry] {
+		let levels = SplitTopicLevels(topic)
+		self.state.With((st) => {
+			let best = Map[I64, U8].New()
+			MatchNode((*st).root, levels, 0, best)
+			let out = List[SubscriberEntry].WithCapacity(best.Len())
+			for sid, qos in best {
+				out.Push(SubscriberEntry{ sessionId: sid; qos: qos })
+			}
+			out
+		})
+	}
+
+	/// Returns the number of active non-root trie nodes (`0` when fully drained).
+	pub fun ActiveNodes(self) -> I64 {
+		self.state.With((st) => (*st).nodeCount)
+	}
+
+	/// Returns the total number of active `(sessionId, filter)` subscription entries.
+	pub fun ActiveSubscriptions(self) -> I64 {
+		self.state.With((st) => (*st).subCount)
+	}
+}

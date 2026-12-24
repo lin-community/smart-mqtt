@@ -1,0 +1,159 @@
+//! CLI configuration parser for the standalone `smart-mqtt` binary.
+
+/// Parsed command-line configuration for the `smart-mqtt` server binary.
+pub struct CliConfig {
+	pub listenAddr: String = "0.0.0.0:1883"
+	pub tlsListenAddr: String = ""
+	pub certPath: String = ""
+	pub keyPath: String = ""
+	pub allowAnonymous: Bool = true
+	pub users: Map[String, String]
+	pub maxClients: I64 = 10_000
+	pub maxPacketBytes: I64 = 1_048_576
+	pub showHelp: Bool = false
+	pub showVersion: Bool = false
+}
+
+fun ParsePositiveInt(s: String, flagName: String) -> I64 ! String {
+	if s.Len() == 0 { return .Err("missing integer value for " + flagName) }
+	var val: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .Err("invalid integer for " + flagName + ": " + s)
+		}
+		val = val * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if val <= 0 { return .Err(flagName + " must be > 0") }
+	.Ok(val)
+}
+
+fun SplitUserPass(spec: String) -> struct(String, String) ! String {
+	var colonIdx: I64 = -1
+	var i: I64 = 0
+	for i < spec.Len() {
+		if spec.ByteAt(i) == b':' {
+			colonIdx = i
+			break
+		}
+		i += 1
+	}
+	if colonIdx <= 0 || colonIdx + 1 >= spec.Len() {
+		return .Err("invalid --user format (expected user:password): " + spec)
+	}
+	let user = String.FromBytes(spec.Bytes()[0..colonIdx])
+	let pass = String.FromBytes(spec.Bytes()[colonIdx + 1..spec.Len()])
+	.Ok(.(user, pass))
+}
+
+fun ParseBoolFlag(raw: String, flagName: String) -> Bool ! String {
+	if raw == "true" || raw == "1" { return .Ok(true) }
+	if raw == "false" || raw == "0" { return .Ok(false) }
+	.Err("invalid boolean value for " + flagName + ": " + raw)
+}
+
+fun HasPrefix(s: String, prefix: String) -> Bool {
+	if s.Len() < prefix.Len() { return false }
+	var i: I64 = 0
+	for i < prefix.Len() {
+		if s.ByteAt(i) != prefix.ByteAt(i) { return false }
+		i += 1
+	}
+	true
+}
+
+/// Parses and validates `smart-mqtt` CLI arguments (starting at index `1`, skipping argv[0]).
+pub fun ParseCliArgs(args: List[String]) -> CliConfig ! String {
+	var cfg = CliConfig{ users: Map[String, String].New() }
+	var i: I64 = 1
+	for i < args.Len() {
+		let arg = args[i]
+		if arg == "--help" || arg == "-h" {
+			cfg.showHelp = true
+			return .Ok(cfg)
+		} else if arg == "--version" || arg == "-v" {
+			cfg.showVersion = true
+			return .Ok(cfg)
+		} else if arg == "--listen" {
+			if i + 1 >= args.Len() { return .Err("missing value for --listen") }
+			i += 1
+			cfg.listenAddr = args[i]
+		} else if HasPrefix(arg, "--listen=") {
+			cfg.listenAddr = String.FromBytes(arg.Bytes()[9..arg.Len()])
+		} else if arg == "--tls-listen" {
+			if i + 1 >= args.Len() { return .Err("missing value for --tls-listen") }
+			i += 1
+			cfg.tlsListenAddr = args[i]
+		} else if HasPrefix(arg, "--tls-listen=") {
+			cfg.tlsListenAddr = String.FromBytes(arg.Bytes()[13..arg.Len()])
+		} else if arg == "--cert" {
+			if i + 1 >= args.Len() { return .Err("missing value for --cert") }
+			i += 1
+			cfg.certPath = args[i]
+		} else if HasPrefix(arg, "--cert=") {
+			cfg.certPath = String.FromBytes(arg.Bytes()[7..arg.Len()])
+		} else if arg == "--key" {
+			if i + 1 >= args.Len() { return .Err("missing value for --key") }
+			i += 1
+			cfg.keyPath = args[i]
+		} else if HasPrefix(arg, "--key=") {
+			cfg.keyPath = String.FromBytes(arg.Bytes()[6..arg.Len()])
+		} else if arg == "--allow-anonymous" {
+			cfg.allowAnonymous = true
+		} else if HasPrefix(arg, "--allow-anonymous=") {
+			let v = String.FromBytes(arg.Bytes()[18..arg.Len()])
+			cfg.allowAnonymous = try ParseBoolFlag(v, "--allow-anonymous")
+		} else if arg == "--user" {
+			if i + 1 >= args.Len() { return .Err("missing value for --user") }
+			i += 1
+			let .(u, p) = try SplitUserPass(args[i])
+			cfg.users.Set(u, p)
+		} else if HasPrefix(arg, "--user=") {
+			let spec = String.FromBytes(arg.Bytes()[7..arg.Len()])
+			let .(u, p) = try SplitUserPass(spec)
+			cfg.users.Set(u, p)
+		} else if arg == "--max-clients" {
+			if i + 1 >= args.Len() { return .Err("missing value for --max-clients") }
+			i += 1
+			cfg.maxClients = try ParsePositiveInt(args[i], "--max-clients")
+		} else if HasPrefix(arg, "--max-clients=") {
+			let v = String.FromBytes(arg.Bytes()[14..arg.Len()])
+			cfg.maxClients = try ParsePositiveInt(v, "--max-clients")
+		} else if arg == "--max-packet-bytes" {
+			if i + 1 >= args.Len() { return .Err("missing value for --max-packet-bytes") }
+			i += 1
+			cfg.maxPacketBytes = try ParsePositiveInt(args[i], "--max-packet-bytes")
+		} else if HasPrefix(arg, "--max-packet-bytes=") {
+			let v = String.FromBytes(arg.Bytes()[19..arg.Len()])
+			cfg.maxPacketBytes = try ParsePositiveInt(v, "--max-packet-bytes")
+		} else {
+			return .Err("unknown argument: " + arg)
+		}
+		i += 1
+	}
+
+	if cfg.showHelp || cfg.showVersion { return .Ok(cfg) }
+
+	// Validate addresses early.
+	match ParseListenAddr(cfg.listenAddr) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e.message)
+	}
+	if cfg.tlsListenAddr.Len() > 0 {
+		match ParseListenAddr(cfg.tlsListenAddr) {
+			.Ok(_) => {}
+			.Err(e) => return .Err("tls-listen: " + e.message)
+		}
+		if cfg.certPath.Len() == 0 {
+			return .Err("--cert is required when --tls-listen is set")
+		}
+		if cfg.keyPath.Len() == 0 {
+			return .Err("--key is required when --tls-listen is set")
+		}
+	} else if cfg.certPath.Len() > 0 || cfg.keyPath.Len() > 0 {
+		return .Err("--cert and --key require --tls-listen")
+	}
+	.Ok(cfg)
+}

@@ -1,0 +1,118 @@
+//! Structured error types for `smart-mqtt`.
+
+/// Classification of a broker configuration, topic, protocol, or I/O error.
+pub enum BrokerErrorKind {
+	InvalidConfig
+	InvalidTopic
+	LimitExceeded
+	Protocol
+	Io
+	NotRunning
+	AlreadyRunning
+}
+
+def BrokerErrorKind: Eq, ToString {
+	/// Returns `true` if both error kinds are equal.
+	@NoGC
+	pub fun Eq(self, other: BrokerErrorKind) -> Bool {
+		match self {
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.InvalidTopic => match other {
+				.InvalidTopic => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Protocol => match other {
+				.Protocol => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+			.NotRunning => match other {
+				.NotRunning => true
+				_ => false
+			}
+			.AlreadyRunning => match other {
+				.AlreadyRunning => true
+				_ => false
+			}
+		}
+	}
+
+	/// Returns the canonical lowercase label for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid_config"
+			.InvalidTopic => "invalid_topic"
+			.LimitExceeded => "limit_exceeded"
+			.Protocol => "protocol"
+			.Io => "io"
+			.NotRunning => "not_running"
+			.AlreadyRunning => "already_running"
+		}
+	}
+}
+
+/// Structured error returned by `smart-mqtt` broker and storage operations.
+pub struct BrokerError {
+	pub kind: BrokerErrorKind
+	pub message: String
+}
+
+def BrokerError {
+	/// Creates a `BrokerError` with the specified `kind` and `message`.
+	pub fun New(kind: BrokerErrorKind, message: String) -> BrokerError {
+		BrokerError{ kind: kind; message: message }
+	}
+
+	/// Creates an invalid-configuration error.
+	pub fun InvalidConfig(message: String) -> BrokerError {
+		BrokerError{ kind: .InvalidConfig; message: message }
+	}
+
+	/// Creates an invalid topic name or filter error.
+	pub fun InvalidTopic(message: String) -> BrokerError {
+		BrokerError{ kind: .InvalidTopic; message: message }
+	}
+
+	/// Creates a resource-budget exceeded error.
+	pub fun LimitExceeded(message: String) -> BrokerError {
+		BrokerError{ kind: .LimitExceeded; message: message }
+	}
+
+	/// Creates a protocol violation error.
+	pub fun Protocol(message: String) -> BrokerError {
+		BrokerError{ kind: .Protocol; message: message }
+	}
+
+	/// Creates an I/O or socket error.
+	pub fun Io(message: String) -> BrokerError {
+		BrokerError{ kind: .Io; message: message }
+	}
+
+	/// Creates an error indicating the broker is not running.
+	pub fun NotRunning(message: String) -> BrokerError {
+		BrokerError{ kind: .NotRunning; message: message }
+	}
+
+	/// Creates an error indicating the broker is already running.
+	pub fun AlreadyRunning(message: String) -> BrokerError {
+		BrokerError{ kind: .AlreadyRunning; message: message }
+	}
+}
+
+def BrokerError: ToString {
+	/// Formats this error as `<kind>: <message>`.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.kind.ToString() + ": " + self.message
+	}
+}

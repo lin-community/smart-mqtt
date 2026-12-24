@@ -1,0 +1,247 @@
+//! Pure unit tests (no network sockets required): trie, wildcards, `$SYS` isolation,
+//! pruning, retain bounds, VarInt pre-alloc bomb defense, auth, options, and CLI parser.
+
+@file:When(BuildTarget.IS_TEST)
+
+import mqtt
+import smart_socket
+import std.testing
+
+@Test
+fun TestTrieWildcardsAndDedupQosUpgrade(t: ^testing.Test) {
+	let trie = TopicTrie.New()
+	_ = t.AssertOk(trie.Subscribe(1, "s/+", 0u8, 100))
+	_ = t.AssertOk(trie.Subscribe(1, "s/#", 1u8, 100))
+	_ = t.AssertOk(trie.Subscribe(2, "a/+/c", 0u8, 100))
+	_ = t.AssertOk(trie.Subscribe(3, "a/#", 1u8, 100))
+
+	let m1 = trie.Match("s/temp")
+	t.Equal(m1.Len(), 1)
+	t.Equal(m1[0].sessionId, 1)
+	t.Equal(m1[0].qos, 1u8)
+
+	// Multi-level wildcard matches parent level itself (MQTT-4.7.1-2).
+	let mParent = trie.Match("s")
+	t.Equal(mParent.Len(), 1)
+	t.Equal(mParent[0].sessionId, 1)
+	t.Equal(mParent[0].qos, 1u8)
+
+	let m2 = trie.Match("a/b/c")
+	t.Equal(m2.Len(), 2)
+	var saw2 = false
+	var saw3 = false
+	var i: I64 = 0
+	for i < m2.Len() {
+		if m2[i].sessionId == 2 {
+			saw2 = true
+			t.Equal(m2[i].qos, 0u8)
+		}
+		if m2[i].sessionId == 3 {
+			saw3 = true
+			t.Equal(m2[i].qos, 1u8)
+		}
+		i += 1
+	}
+	t.Assert(saw2 && saw3)
+	t.Equal(trie.Match("a/b/d").Len(), 1)
+
+	// TopicMatchesFilter parity.
+	t.Assert(TopicMatchesFilter("a/b/c", "a/+/c"))
+	t.Assert(TopicMatchesFilter("a", "a/#"))
+	t.Assert(TopicMatchesFilter("/finance", "+/+"))
+	t.Assert(TopicMatchesFilter("/finance", "/+"))
+	t.Assert(!TopicMatchesFilter("/finance", "+"))
+}
+
+@Test
+fun TestTrieSysIsolation(t: ^testing.Test) {
+	let trie = TopicTrie.New()
+	_ = t.AssertOk(trie.Subscribe(1, "#", 0u8, 100))
+	_ = t.AssertOk(trie.Subscribe(2, "+/stats", 0u8, 100))
+	_ = t.AssertOk(trie.Subscribe(3, "$SYS/#", 0u8, 100))
+
+	// MQTT-4.7.2-1: leading `+` / `#` MUST NOT match `$SYS/...`.
+	let m = trie.Match("$SYS/stats")
+	t.Equal(m.Len(), 1)
+	t.Equal(m[0].sessionId, 3)
+
+	let mRoot = trie.Match("$SYS")
+	t.Equal(mRoot.Len(), 1)
+	t.Equal(mRoot[0].sessionId, 3)
+
+	t.Assert(!TopicMatchesFilter("$SYS/stats", "#"))
+	t.Assert(!TopicMatchesFilter("$SYS/stats", "+/stats"))
+	t.Assert(TopicMatchesFilter("$SYS/stats", "$SYS/#"))
+	t.Assert(TopicMatchesFilter("$SYS/broker/uptime", "$SYS/+/uptime"))
+}
+
+@Test
+fun TestTrieEmptyBranchPruning1000(t: ^testing.Test) {
+	let trie = TopicTrie.New()
+	var i: I64 = 0
+	for i < 1_000 {
+		let topic = "ephemeral/g" + (i % 25).ToString() + "/d" + i.ToString() + "/+"
+		_ = t.AssertOk(trie.Subscribe(i + 1, topic, 0u8, 10))
+		i += 1
+	}
+	t.Assert(trie.ActiveNodes() > 0)
+	t.Equal(trie.ActiveSubscriptions(), 1_000)
+
+	// Unsubscribe first half explicitly, remove second half via RemoveClient.
+	i = 0
+	for i < 500 {
+		let topic = "ephemeral/g" + (i % 25).ToString() + "/d" + i.ToString() + "/+"
+		t.Assert(trie.Unsubscribe(i + 1, topic))
+		i += 1
+	}
+	i = 500
+	for i < 1_000 {
+		trie.RemoveClient(i + 1)
+		i += 1
+	}
+	t.Equal(trie.ActiveSubscriptions(), 0)
+	t.Equal(trie.ActiveNodes(), 0)
+}
+
+@Test
+fun TestTopicValidationAndLimits(t: ^testing.Test) {
+	t.AssertOk(ValidateTopicName("sensors/room1/temp", 1024, 32))
+	_ = t.AssertErr(ValidateTopicName("", 1024, 32))
+	_ = t.AssertErr(ValidateTopicName("sensors/+/temp", 1024, 32))
+	_ = t.AssertErr(ValidateTopicName("sensors/#", 1024, 32))
+	_ = t.AssertErr(ValidateTopicName("a/b/c", 1024, 2))
+	_ = t.AssertErr(ValidateTopicName("abcdef", 5, 32))
+
+	t.AssertOk(ValidateTopicFilter("sensors/+/temp", 1024, 32))
+	t.AssertOk(ValidateTopicFilter("sensors/#", 1024, 32))
+	t.AssertOk(ValidateTopicFilter("#", 1024, 32))
+	_ = t.AssertErr(ValidateTopicFilter("", 1024, 32))
+	_ = t.AssertErr(ValidateTopicFilter("sensors/a+b/temp", 1024, 32))
+	_ = t.AssertErr(ValidateTopicFilter("sensors/#/temp", 1024, 32))
+	_ = t.AssertErr(ValidateTopicFilter("sensors/a#", 1024, 32))
+
+	var deep = "l0"
+	var i: I64 = 1
+	for i <= 32 {
+		deep = deep + "/l" + i.ToString()
+		i += 1
+	}
+	_ = t.AssertErr(ValidateTopicName(deep, 1024, 32))
+	_ = t.AssertErr(ValidateTopicFilter(deep, 1024, 32))
+}
+
+@Test
+fun TestRetainStoreBoundsAndClear(t: ^testing.Test) {
+	let store = RetainStore.New(2, 4)
+	_ = t.AssertOk(store.Set("sensors/t1", mqtt.StringToBytes("ok1"), .AtMostOnce, []))
+	_ = t.AssertOk(store.Set("sensors/t2", mqtt.StringToBytes("ok2"), .AtLeastOnce, []))
+	t.Equal(store.Count(), 2)
+
+	// Exceeds maxRetainedMessages.
+	_ = t.AssertErr(store.Set("sensors/t3", mqtt.StringToBytes("ok3"), .AtMostOnce, []))
+	// Exceeds maxRetainPayloadBytes.
+	_ = t.AssertErr(store.Set("sensors/t1", mqtt.StringToBytes("toolong"), .AtMostOnce, []))
+	// Overwrite existing entry within limit succeeds.
+	_ = t.AssertOk(store.Set("sensors/t1", mqtt.StringToBytes("new"), .AtMostOnce, []))
+	// Empty payload clears entry.
+	_ = t.AssertOk(store.Set("sensors/t1", [], .AtMostOnce, []))
+	t.Equal(store.Count(), 1)
+	let matched = store.MatchFilter("sensors/+")
+	t.Equal(matched.Len(), 1)
+	t.Equal(matched[0].topic, "sensors/t2")
+
+	// $SYS isolation in RetainStore.MatchFilter.
+	_ = t.AssertOk(store.Set("$SYS/ver", mqtt.StringToBytes("1"), .AtMostOnce, []))
+	t.Equal(store.MatchFilter("#").Len(), 1)
+	t.Equal(store.MatchFilter("$SYS/#").Len(), 1)
+}
+
+@Test
+fun TestProtocolPreAllocVarIntBombDefense(t: ^testing.Test) {
+	let proto = MqttProtocol(.V311, 128)
+	let dec = proto.decode
+	let rb = box smart_socket.ReadBuffer.New(64, 1024)
+	// PUBLISH header (0x30) claiming remainingLength = 16,384 (VarInt: 0x80 0x80 0x01) with zero payload bytes!
+	let bomb: Array[U8, 4] = [0x30u8, 0x80u8, 0x80u8, 0x01u8]
+	_ = t.AssertOk((*rb).Append(bomb.AsSlice()))
+	match dec(var *rb) {
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+		_ => t.Fail("expected pre-allocation LimitExceeded error for oversized VarInt")
+	}
+	// Non-minimal VarInt rejected.
+	(*rb).Clear()
+	let nonMin: Array[U8, 3] = [0x30u8, 0x80u8, 0x00u8]
+	_ = t.AssertOk((*rb).Append(nonMin.AsSlice()))
+	match dec(var *rb) {
+		.Err(e) => t.Equal(e.kind, .Protocol)
+		_ => t.Fail("expected Protocol error for non-minimal VarInt")
+	}
+	// Truncated header stays buffered without error.
+	(*rb).Clear()
+	let partial: Array[U8, 2] = [0x30u8, 0x80u8]
+	_ = t.AssertOk((*rb).Append(partial.AsSlice()))
+	match t.AssertOk(dec(var *rb)) {
+		.None => t.Equal((*rb).ReadableLen(), 2)
+		.Some(_) => t.Fail("expected incomplete frame")
+	}
+}
+
+@Test
+fun TestStaticUsersAuthConstantTime(t: ^testing.Test) {
+	let users = Map[String, String].New()
+	users.Set("admin", "s3cr3t!")
+	let auth = StaticUsersAuth(users)
+	// Mutating original map must not affect snapshot.
+	users.Set("admin", "changed")
+
+	t.Assert(auth("c1", .Some("admin"), .Some(mqtt.StringToBytes("s3cr3t!"))))
+	t.Assert(!auth("c1", .Some("admin"), .Some(mqtt.StringToBytes("s3cr3t?"))))
+	t.Assert(!auth("c1", .Some("admin"), .Some(mqtt.StringToBytes("s3cr3t"))))
+	t.Assert(!auth("c1", .Some("admin"), .None))
+	t.Assert(!auth("c1", .None, .Some(mqtt.StringToBytes("s3cr3t!"))))
+	t.Assert(!auth("c1", .Some("ghost"), .Some(mqtt.StringToBytes("s3cr3t!"))))
+}
+
+@Test
+fun TestCliArgParsing(t: ^testing.Test) {
+	let good = t.AssertOk(ParseCliArgs(["smart-mqtt", "--listen", "127.0.0.1:1883", "--tls-listen=:8883", "--cert", "cert.pem", "--key", "key.pem", "--allow-anonymous=false", "--user", "alice:pw123", "--max-clients", "500", "--max-packet-bytes=2048"]))
+	t.Equal(good.listenAddr, "127.0.0.1:1883")
+	t.Equal(good.tlsListenAddr, ":8883")
+	t.Equal(good.certPath, "cert.pem")
+	t.Equal(good.keyPath, "key.pem")
+	t.Assert(!good.allowAnonymous)
+	t.Equal(good.maxClients, 500)
+	t.Equal(good.maxPacketBytes, 2048)
+	t.Equal(t.AssertSome(good.users.Get("alice")), "pw123")
+
+	// Reject invalid port.
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--listen", "127.0.0.1:99999"]))
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--listen", "badaddr"]))
+	// Reject missing cert/key when --tls-listen is set.
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--tls-listen", ":8883"]))
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--tls-listen", ":8883", "--cert", "c.pem"]))
+	// Reject cert/key without --tls-listen.
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--cert", "c.pem"]))
+	// Reject invalid --user format and non-positive integers.
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--user", "nocolon"]))
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--max-clients", "0"]))
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--max-packet-bytes", "-5"]))
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--allow-anonymous=maybe"]))
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--unknown"]))
+}
+
+@Test
+fun TestBrokerOptionsValidate(t: ^testing.Test) {
+	t.AssertOk(BrokerOptions{}.Validate())
+	t.AssertOk(BrokerOptions{ listenAddr: "127.0.0.1:0" }.Validate())
+	t.AssertOk(BrokerOptions{ listenAddr: ":1883" }.Validate())
+	t.AssertOk(BrokerOptions{ listenAddr: "[::1]:1883" }.Validate())
+	_ = t.AssertErr(BrokerOptions{ listenAddr: "" }.Validate())
+	_ = t.AssertErr(BrokerOptions{ listenAddr: "127.0.0.1:70000" }.Validate())
+	_ = t.AssertErr(BrokerOptions{ maxClients: 0 }.Validate())
+	_ = t.AssertErr(BrokerOptions{ maxPacketBytes: 0 }.Validate())
+	_ = t.AssertErr(BrokerOptions{ maxTopicLevels: 0 }.Validate())
+	_ = t.AssertErr(BrokerOptions{ maxSubscriptionsPerClient: 0 }.Validate())
+	_ = t.AssertErr(BrokerOptions{ maxRetainedMessages: -1 }.Validate())
+	_ = t.AssertErr(BrokerOptions{ maxRetainPayloadBytes: -1 }.Validate())
+}

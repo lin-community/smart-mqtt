@@ -1,0 +1,5 @@
+.lin/
+/smart-mqtt
+/smart-mqtt.exe
+*.log
+.DS_Store

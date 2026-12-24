@@ -1,0 +1,30 @@
+# smart-mqtt (0.1.0)
+
+> Pure-Lin single-binary lightweight MQTT 3.1.1 / 5.0 broker (Mosquitto-lite + embeddable library) built on `lin-community/smart-socket` (>=0.2.0) and `lin-community/mqtt` (>=0.1.1). Zero FFI, zero `unsafe`.
+
+## Package & Entrypoints
+
+- Library entry: `src`
+- Binary entry: `cmd/smart-mqtt` (imports `src as smart_mqtt` per `lin#70` `PKG009`)
+- Dependencies: `smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.0" }`, `"lin-community/mqtt" = ">=0.1.1"`
+
+## Modules
+
+- `src/errors.lin`: `BrokerErrorKind`, `BrokerError`
+- `src/trie.lin`: `SubscriberEntry`, `TopicTrie` (`New`, `Subscribe`, `Unsubscribe`, `RemoveClient`, `Match`, `ActiveNodes`, `ActiveSubscriptions`), `SplitTopicLevels`, `ValidateTopicName`, `ValidateTopicFilter`, `TopicMatchesFilter`
+- `src/retain.lin`: `RetainedMessage`, `RetainStore` (`New`, `Set`, `MatchFilter`, `Count`, `Clear`)
+- `src/protocol.lin`: `MqttProtocol(version, maxPacketBytes) -> Protocol[mqtt.Packet]`, `EncodeMqttPacket`
+- `src/config.lin`: `AuthHook`, `AclHook`, `ClientInfo`, `BrokerStats`, `BrokerOptions` (`Validate`), `ParseListenAddr`, `StaticUsersAuth`
+- `src/handlers.lin`: per-connection MQTT state machine, `RoutePublish` (`SharedBytes` QoS 0 fan-out + QoS 1), `HandleConnect` (sticky V311->V5 upgrade, atomic `suppressWill` takeover), `HandleSubscribe`, `HandleUnsubscribe`, `HandlePublish`, `HandleSessionClosed`, `RunKeepAliveReaper`
+- `src/broker.lin`: `Broker` (`New`, `WithAuth`, `WithAcl`, `WithTransportAdapter`, `OnConnect`, `OnPublish`, `OnDisconnect`, `Start`, `Serve`, `Stop`, `BoundPort`, `PublishLocal`, `Stats`, `ActiveTrieNodes`)
+- `src/cli.lin`: `CliConfig`, `ParseCliArgs`
+
+## Key Invariants
+
+- Pre-allocation VarInt `remainingLength <= maxPacketBytes` check on `ReadBuffer`.
+- First packet on every connection must be `.Connect`.
+- MQTT-4.7.2-1: leading `+` / `#` never match `$`-prefixed topics.
+- Per-client deduplication upgrades to highest matched QoS; empty trie branches pruned to `0` active nodes.
+- Constant-time password comparison in `StaticUsersAuth`; `AuthHook` and `AclHook` run outside locks.
+- Version-aware codes: V311 `CONNACK` (`0x00`/`0x02`/`0x04`/`0x05`) & `SUBACK` (`0x00`/`0x01`/`0x80`); V5 `CONNACK` (`0x00`/`0x85`/`0x86`/`0x87`) & `SUBACK` (`0x00`/`0x01`/`0x87`/`0x8F`).
+- CLI flags: `--listen`, `--tls-listen`, `--cert`, `--key`, `--allow-anonymous`, `--user`, `--max-clients`, `--max-packet-bytes`, `--version`, `--help`.

@@ -1,0 +1,16 @@
+[package]
+name = "smart-mqtt"
+version = "0.1.0"
+lin = ">=0.21.0"
+entry = "src"
+description = "Pure-Lin single-binary lightweight MQTT 3.1.1 / 5.0 broker (Mosquitto-lite + embeddable library) built on smart-socket and mqtt."
+description_zh = "基于 smart-socket 与 mqtt 构建的纯 Lin 单二进制轻量 MQTT 3.1.1 / 5.0 Broker（Mosquitto 平替 + 可内嵌库）。"
+license = "Apache-2.0"
+
+[[bin]]
+name = "smart-mqtt"
+entry = "cmd/smart-mqtt"
+
+[dependencies]
+smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.0" }
+"lin-community/mqtt" = ">=0.1.1"

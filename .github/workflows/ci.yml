@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  LIN_VERSION: "0.21.0"
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lin (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION="$LIN_VERSION" curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+          echo "LIN_HOME=$HOME/.lin" >> "$GITHUB_ENV"
+
+      - name: Install Lin (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:LIN_NO_MODIFY_PATH = "1"
+          $env:LIN_VERSION = $env:LIN_VERSION
+          irm https://linlang-dev.github.io/lin/install.ps1 | iex
+          "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "LIN_HOME=$HOME\.lin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Verify Lin version
+        run: lin --version
+
+      - name: Pure-Lin boundary check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -RInE 'std\.ffi|core\.ffi|@Extern|@Link' src cmd --include='*.lin' --exclude='*_test.lin'; then
+            echo "::error::pure package contains FFI/external dependencies"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          miss = []
+          for root in ("src", "cmd"):
+              for p in sorted(pathlib.Path(root).rglob("*.lin")):
+                  if p.name.endswith("_test.lin"):
+                      continue
+                  lines = p.read_text(encoding="utf-8").splitlines()
+                  for i, line in enumerate(lines):
+                      code = line.split("//", 1)[0]
+                      if re.search(r'\bunsafe\b', code):
+                          ctx = "\n".join(lines[max(0, i-3):i+1])
+                          if "SAFETY:" not in ctx:
+                              miss.append(f"{p}:{i+1}: {line.strip()}")
+          if miss:
+              print("::error::unannotated unsafe usage:\n" + "\n".join(miss), file=sys.stderr)
+              sys.exit(1)
+          print("Pure-Lin boundary & // SAFETY: check passed.")
+          PY
+
+      - name: Format check
+        run: lin fmt --check .
+
+      - name: Type check
+        run: lin check --deny-warnings .
+
+      - name: Build CLI binary
+        run: lin build cmd/smart-mqtt -o .lin/smart-mqtt
+
+      - name: Run tests
+        run: lin test --no-cache -v .
+
+      - name: Run race tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --race -v .

@@ -1,0 +1,370 @@
+//! Embeddable pure-Lin MQTT 3.1.1 / 5.0 broker built on `smart-socket` and `mqtt`.
+
+import core.atomic
+import mqtt
+import smart_socket
+import std.net
+import std.sync
+
+/// Embeddable pure-Lin MQTT 3.1.1 / 5.0 broker.
+pub struct Broker {
+	opts: BrokerOptions
+	authHook: ?AuthHook
+	aclHook: ?AclHook
+	transportAdapter: ?((net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError)
+	onConnect: ?((ClientInfo) -> Unit)
+	onPublish: ?((ClientInfo, mqtt.PublishPacket) -> Unit)
+	onDisconnect: ?((ClientInfo, Bool) -> Unit)
+	rt: ?^BrokerRuntime
+	server: ?smart_socket.QuickServer[mqtt.Packet]
+	boundPort: U16
+}
+
+def Broker {
+	/// Creates a new `Broker` configured with `opts`.
+	pub fun New(opts: BrokerOptions) -> Broker {
+		Broker{
+			opts: opts
+			authHook: .None
+			aclHook: .None
+			transportAdapter: .None
+			onConnect: .None
+			onPublish: .None
+			onDisconnect: .None
+			rt: .None
+			server: .None
+			boundPort: 0u16
+		}
+	}
+
+	/// Installs an authentication hook (automatically turns auth Fail-Closed).
+	pub fun WithAuth(self, hook: AuthHook) -> Broker {
+		Broker{
+			opts: self.opts
+			authHook: .Some(hook)
+			aclHook: self.aclHook
+			transportAdapter: self.transportAdapter
+			onConnect: self.onConnect
+			onPublish: self.onPublish
+			onDisconnect: self.onDisconnect
+			rt: self.rt
+			server: self.server
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Installs a topic publish/subscribe ACL hook.
+	pub fun WithAcl(self, hook: AclHook) -> Broker {
+		Broker{
+			opts: self.opts
+			authHook: self.authHook
+			aclHook: .Some(hook)
+			transportAdapter: self.transportAdapter
+			onConnect: self.onConnect
+			onPublish: self.onPublish
+			onDisconnect: self.onDisconnect
+			rt: self.rt
+			server: self.server
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Installs a pluggable transport handshake adapter (e.g. TLCP or custom encrypted transport).
+	pub fun WithTransportAdapter(self, adapter: (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError) -> Broker {
+		Broker{
+			opts: self.opts
+			authHook: self.authHook
+			aclHook: self.aclHook
+			transportAdapter: .Some(adapter)
+			onConnect: self.onConnect
+			onPublish: self.onPublish
+			onDisconnect: self.onDisconnect
+			rt: self.rt
+			server: self.server
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Registers a callback invoked after a client connects and authenticates.
+	pub fun OnConnect(self, hook: (ClientInfo) -> Unit) -> Broker {
+		Broker{
+			opts: self.opts
+			authHook: self.authHook
+			aclHook: self.aclHook
+			transportAdapter: self.transportAdapter
+			onConnect: .Some(hook)
+			onPublish: self.onPublish
+			onDisconnect: self.onDisconnect
+			rt: self.rt
+			server: self.server
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Registers a callback invoked for every authorized inbound `PUBLISH`.
+	pub fun OnPublish(self, hook: (ClientInfo, mqtt.PublishPacket) -> Unit) -> Broker {
+		Broker{
+			opts: self.opts
+			authHook: self.authHook
+			aclHook: self.aclHook
+			transportAdapter: self.transportAdapter
+			onConnect: self.onConnect
+			onPublish: .Some(hook)
+			onDisconnect: self.onDisconnect
+			rt: self.rt
+			server: self.server
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Registers a callback invoked when an authenticated client disconnects (`graceful: Bool`).
+	pub fun OnDisconnect(self, hook: (ClientInfo, Bool) -> Unit) -> Broker {
+		Broker{
+			opts: self.opts
+			authHook: self.authHook
+			aclHook: self.aclHook
+			transportAdapter: self.transportAdapter
+			onConnect: self.onConnect
+			onPublish: self.onPublish
+			onDisconnect: .Some(hook)
+			rt: self.rt
+			server: self.server
+			boundPort: self.boundPort
+		}
+	}
+
+	/// Validates options, binds the listener, starts accepting connections, and launches the reaper.
+	pub fun Start(var self) -> Unit ! BrokerError {
+		match self.rt {
+			.Some(_) => return .Err(BrokerError.AlreadyRunning("broker is already running"))
+			.None => {}
+		}
+		try self.opts.Validate()
+		let .(host, port) = try ParseListenAddr(self.opts.listenAddr)
+		let rl: ?smart_socket.RateLimiterPlugin[mqtt.Packet] = if self.opts.maxPublishPerSec > 0 { .Some(smart_socket.RateLimiterPlugin[mqtt.Packet].New(self.opts.maxPublishPerSec as F64, self.opts.maxPublishPerSec as F64, 0.0, 0.0, false)) } else { .None }
+		let rt = box BrokerRuntime{
+			opts: self.opts
+			authHook: self.authHook
+			aclHook: self.aclHook
+			onConnect: self.onConnect
+			onPublish: self.onPublish
+			onDisconnect: self.onDisconnect
+			trie: TopicTrie.New()
+			retain: RetainStore.New(self.opts.maxRetainedMessages, self.opts.maxRetainPayloadBytes)
+			rateLimiter: rl
+			connsBySid: Mutex[Map[I64, ^ConnState]].New(Map[I64, ^ConnState].New())
+			clientsById: Mutex[Map[String, ^ConnState]].New(Map[String, ^ConnState].New())
+			messagesPublished: atomic.I64.New(0)
+			stopping: atomic.Bool.New(false)
+			stopCh: Channel[Bool].New(1)
+			wg: sync.WaitGroup.New()
+		}
+
+		let maxBuf = if self.opts.maxPacketBytes + 16 > 65_536 { self.opts.maxPacketBytes + 16 } else { 65_536 }
+		let readChunk = if maxBuf < 16_384 { maxBuf } else { 16_384 }
+		let sockOpts = smart_socket.ServerOptions{
+			readBufferBytes: readChunk
+			maxReadBufferBytes: maxBuf
+			maxSessions: self.opts.maxClients
+			tlsServer: self.opts.tlsServer
+		}
+		let baseProto = MqttProtocol(.V311, self.opts.maxPacketBytes)
+		let proc = smart_socket.MessageProcessor[mqtt.Packet]{
+			process: (session, pkt) => {
+				let connOpt = (*rt).connsBySid.With((m) => (*m).Get(session.Id()))
+				let conn = match connOpt {
+					.Some(c) => c
+					.None => {
+						session.Close(true)
+						return
+					}
+				}
+				match pkt {
+					.Connect(c) => HandleConnect(rt, conn, c)
+					other => {
+						if !(*conn).connected.Load() {
+							session.Close(true)
+							return
+						}
+						match other {
+							.Publish(p) => HandlePublish(rt, conn, p)
+							.Subscribe(s) => HandleSubscribe(rt, conn, s)
+							.Unsubscribe(u) => HandleUnsubscribe(rt, conn, u)
+							.PingReq => SendPacket(session, .PingResp, (*conn).Protocol())
+							.Disconnect(_) => {
+								(*conn).suppressWill.Store(true)
+								session.Close(true)
+							}
+							_ => session.Close(true)
+						}
+					}
+				}
+			}
+			onStateEvent: (session, ev) => match ev {
+				.SessionClosed => HandleSessionClosed(rt, session)
+				_ => {}
+			}
+		}
+
+		var server = smart_socket.QuickServer[mqtt.Packet].New(baseProto, proc).WithOptions(sockOpts).WithProtocolFactory((session) => {
+			let sw = smart_socket.SwitchableProtocol[mqtt.Packet].New(MqttProtocol(.V311, (*rt).opts.maxPacketBytes))
+			let conn = box ConnState{
+				session: session
+				switcher: sw
+				connectedAtMs: smart_socket.NowMs()
+				connected: atomic.Bool.New(false)
+				isV5: atomic.Bool.New(false)
+				suppressWill: atomic.Bool.New(false)
+				keepAliveTimeoutMs: atomic.I64.New(0)
+				nextPacketId: atomic.I64.New(0)
+				clientId: Mutex[String].New("")
+				username: Mutex[?String].New(.None)
+				will: Mutex[?mqtt.WillMessage].New(.None)
+			}
+			(*rt).connsBySid.With((m) => { (*m).Set(session.Id(), conn) })
+			sw.AsProtocol()
+		})
+		match self.transportAdapter {
+			.Some(adapter) => {
+				server = server.WithTransportAdapter(adapter)
+			}
+			.None => {}
+		}
+		match server.Listen(host, port) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(BrokerError.Io(e.ToString()))
+		}
+		self.boundPort = server.Port()
+		match server.Start() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(BrokerError.Io(e.ToString()))
+		}
+		(*rt).wg.Add(1)
+		_ = spawn {
+			RunKeepAliveReaper(rt)
+			(*rt).wg.Done()
+		}
+		self.rt = .Some(rt)
+		self.server = .Some(server)
+		.Ok(.())
+	}
+
+	/// Starts the broker and blocks until `Stop()` completes.
+	pub fun Serve(var self) -> Unit ! BrokerError {
+		try self.Start()
+		match self.rt {
+			.Some(r) => (*r).wg.Wait()
+			.None => {}
+		}
+		.Ok(.())
+	}
+
+	/// Gracefully stops the reaper, suppresses wills on active sessions, and shuts down the server.
+	pub fun Stop(var self) {
+		match self.rt {
+			.Some(r) => {
+				if (*r).stopping.CompareExchange(false, true) {
+					_ = (*r).stopCh.TrySend(true)
+					let active = (*r).connsBySid.With((m) => {
+						let out = List[^ConnState].WithCapacity((*m).Len())
+						for _, c in *m {
+							out.Push(c)
+						}
+						out
+					})
+					var i: I64 = 0
+					for i < active.Len() {
+						(*active[i]).suppressWill.Store(true)
+						i += 1
+					}
+					match self.server {
+						.Some(s) => {
+							var srv = s
+							srv.Shutdown()
+						}
+						.None => {}
+					}
+					(*r).wg.Wait()
+				}
+			}
+			.None => {}
+		}
+	}
+
+	/// Returns the bound listening port (`0` before `Start`).
+	@NoGC
+	pub fun BoundPort(self) -> U16 {
+		self.boundPort
+	}
+
+	/// Publishes a QoS 0 message directly in-process to matching subscribers (zero loopback TCP).
+	pub fun PublishLocal(self, topic: String, payload: List[U8], retain: Bool) -> Unit ! BrokerError {
+		let rt = match self.rt {
+			.Some(r) => r
+			.None => return .Err(BrokerError.NotRunning("broker is not running"))
+		}
+		try ValidateTopicName(topic, (*rt).opts.maxTopicBytes, (*rt).opts.maxTopicLevels)
+		if retain {
+			try (*rt).retain.Set(topic, payload, .AtMostOnce, [])
+		}
+		RoutePublish(rt, topic, payload, .AtMostOnce, false, [])
+		.Ok(.())
+	}
+
+	/// Returns a snapshot of broker runtime counters and trie metrics.
+	pub fun Stats(self) -> BrokerStats {
+		let mon = match self.server {
+			.Some(s) => s.Monitor()
+			.None => smart_socket.MonitorSnapshot{
+				activeSessions: 0
+				totalAccepted: 0
+				totalRejected: 0
+				messagesIn: 0
+				messagesOut: 0
+				bytesIn: 0
+				bytesOut: 0
+				droppedWrites: 0
+				decodeErrors: 0
+				totalErrors: 0
+			}
+		}
+		match self.rt {
+			.Some(r) => BrokerStats{
+				activeClients: (*r).clientsById.With((m) => (*m).Len())
+				totalAccepted: mon.totalAccepted
+				totalRejected: mon.totalRejected
+				messagesIn: mon.messagesIn
+				messagesOut: mon.messagesOut
+				messagesPublished: (*r).messagesPublished.Load()
+				retainedMessages: (*r).retain.Count()
+				activeSubscriptions: (*r).trie.ActiveSubscriptions()
+				activeTrieNodes: (*r).trie.ActiveNodes()
+				bytesIn: mon.bytesIn
+				bytesOut: mon.bytesOut
+				decodeErrors: mon.decodeErrors
+			}
+			.None => BrokerStats{
+				activeClients: 0
+				totalAccepted: 0
+				totalRejected: 0
+				messagesIn: 0
+				messagesOut: 0
+				messagesPublished: 0
+				retainedMessages: 0
+				activeSubscriptions: 0
+				activeTrieNodes: 0
+				bytesIn: 0
+				bytesOut: 0
+				decodeErrors: 0
+			}
+		}
+	}
+
+	/// Returns the number of active non-root nodes in the topic subscription trie.
+	pub fun ActiveTrieNodes(self) -> I64 {
+		match self.rt {
+			.Some(r) => (*r).trie.ActiveNodes()
+			.None => 0
+		}
+	}
+}

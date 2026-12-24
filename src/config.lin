@@ -1,0 +1,206 @@
+//! Configuration, authentication/ACL hooks, and MQTT version-aware return codes.
+
+import mqtt
+import std.tls
+
+// MQTT 3.1.1 CONNACK Return Codes.
+const CONNACK_V311_ACCEPTED: U8 = 0x00u8
+const CONNACK_V311_ID_REJECTED: U8 = 0x02u8
+const CONNACK_V311_BAD_CREDENTIALS: U8 = 0x04u8
+const CONNACK_V311_NOT_AUTHORIZED: U8 = 0x05u8
+
+// MQTT 5.0 CONNACK Reason Codes.
+const CONNACK_V5_SUCCESS: U8 = 0x00u8
+const CONNACK_V5_CLIENT_ID_INVALID: U8 = 0x85u8
+const CONNACK_V5_BAD_CREDENTIALS: U8 = 0x86u8
+const CONNACK_V5_NOT_AUTHORIZED: U8 = 0x87u8
+
+// SUBACK Return / Reason Codes.
+const SUBACK_V311_FAILURE: U8 = 0x80u8
+const SUBACK_V5_NOT_AUTHORIZED: U8 = 0x87u8
+const SUBACK_V5_TOPIC_FILTER_INVALID: U8 = 0x8Fu8
+
+// PUBACK Reason Codes (MQTT 5.0).
+const PUBACK_V5_NOT_AUTHORIZED: U8 = 0x87u8
+
+/// Authentication callback aligned with `mqtt.ConnectPacket` (`password: ?List[U8]`).
+pub type AuthHook = (String, ?String, ?List[U8]) -> Bool
+
+/// Authorization callback for publish (`isPublish = true`) and subscribe (`isPublish = false`).
+pub type AclHook = (String, ?String, String, Bool) -> Bool
+
+/// Connection metadata passed to observability hooks.
+pub struct ClientInfo {
+	pub sessionId: I64
+	pub clientId: String
+	pub username: ?String
+	pub remoteAddr: String
+	pub protocol: mqtt.ProtocolVersion
+	pub isTls: Bool
+}
+
+/// Snapshot of broker runtime counters and trie health.
+pub struct BrokerStats {
+	pub activeClients: I64
+	pub totalAccepted: I64
+	pub totalRejected: I64
+	pub messagesIn: I64
+	pub messagesOut: I64
+	pub messagesPublished: I64
+	pub retainedMessages: I64
+	pub activeSubscriptions: I64
+	pub activeTrieNodes: I64
+	pub bytesIn: I64
+	pub bytesOut: I64
+	pub decodeErrors: I64
+}
+
+/// Fail-Closed broker configuration options with explicit resource budgets.
+pub struct BrokerOptions {
+	pub listenAddr: String = "127.0.0.1:1883"
+	pub maxClients: I64 = 10_000
+	pub maxPacketBytes: I64 = 1_048_576
+	pub maxTopicBytes: I64 = 1_024
+	pub maxTopicLevels: I64 = 32
+	pub maxSubscriptionsPerClient: I64 = 1_000
+	pub maxRetainedMessages: I64 = 10_000
+	pub maxRetainPayloadBytes: I64 = 262_144
+	pub connectTimeoutMs: I64 = 5_000
+	pub defaultKeepAliveSec: I64 = 60
+	pub allowAnonymous: Bool = true
+	pub maxPublishPerSec: I64 = 0
+	pub tlsServer: ?tls.TlsServerConfig = .None
+}
+
+/// Parses `"host:port"`, `":port"`, or `"[ipv6]:port"` into `(host, port)`.
+/// Allows port `0` for ephemeral test binding.
+pub fun ParseListenAddr(addr: String) -> struct(String, U16) ! BrokerError {
+	let n = addr.Len()
+	if n == 0 {
+		return .Err(BrokerError.InvalidConfig("listenAddr must not be empty"))
+	}
+	var host = ""
+	var portStr = ""
+	if addr.ByteAt(0) == b'[' {
+		var closeIdx: I64 = -1
+		var i: I64 = 1
+		for i < n {
+			if addr.ByteAt(i) == b']' {
+				closeIdx = i
+				break
+			}
+			i += 1
+		}
+		if closeIdx <= 1 || closeIdx + 2 >= n || addr.ByteAt(closeIdx + 1) != b':' {
+			return .Err(BrokerError.InvalidConfig("invalid bracketed listenAddr: " + addr))
+		}
+		host = String.FromBytes(addr.Bytes()[1..closeIdx])
+		portStr = String.FromBytes(addr.Bytes()[closeIdx + 2..n])
+	} else {
+		var lastColon: I64 = -1
+		var i: I64 = 0
+		for i < n {
+			if addr.ByteAt(i) == b':' {
+				lastColon = i
+			}
+			i += 1
+		}
+		if lastColon < 0 || lastColon + 1 >= n {
+			return .Err(BrokerError.InvalidConfig("listenAddr must be host:port or :port: " + addr))
+		}
+		host = if lastColon == 0 { "0.0.0.0" } else { String.FromBytes(addr.Bytes()[0..lastColon]) }
+		portStr = String.FromBytes(addr.Bytes()[lastColon + 1..n])
+	}
+	var portVal: I64 = 0
+	var pi: I64 = 0
+	for pi < portStr.Len() {
+		let b = portStr.ByteAt(pi)
+		if b < b'0' || b > b'9' {
+			return .Err(BrokerError.InvalidConfig("invalid port in listenAddr: " + addr))
+		}
+		portVal = portVal * 10 + (b - b'0') as I64
+		if portVal > 65_535 {
+			return .Err(BrokerError.InvalidConfig("port out of range (0..65535): " + addr))
+		}
+		pi += 1
+	}
+	.Ok(.(host, portVal as U16))
+}
+
+def BrokerOptions {
+	/// Validates all resource budgets and the configured listen address.
+	pub fun Validate(self) -> Unit ! BrokerError {
+		_ = try ParseListenAddr(self.listenAddr)
+		if self.maxClients <= 0 {
+			return .Err(BrokerError.InvalidConfig("maxClients must be > 0"))
+		}
+		if self.maxPacketBytes <= 0 {
+			return .Err(BrokerError.InvalidConfig("maxPacketBytes must be > 0"))
+		}
+		if self.maxTopicBytes <= 0 {
+			return .Err(BrokerError.InvalidConfig("maxTopicBytes must be > 0"))
+		}
+		if self.maxTopicLevels <= 0 {
+			return .Err(BrokerError.InvalidConfig("maxTopicLevels must be > 0"))
+		}
+		if self.maxSubscriptionsPerClient <= 0 {
+			return .Err(BrokerError.InvalidConfig("maxSubscriptionsPerClient must be > 0"))
+		}
+		if self.maxRetainedMessages < 0 {
+			return .Err(BrokerError.InvalidConfig("maxRetainedMessages must be >= 0"))
+		}
+		if self.maxRetainPayloadBytes < 0 {
+			return .Err(BrokerError.InvalidConfig("maxRetainPayloadBytes must be >= 0"))
+		}
+		if self.connectTimeoutMs < 0 {
+			return .Err(BrokerError.InvalidConfig("connectTimeoutMs must be >= 0"))
+		}
+		if self.defaultKeepAliveSec < 0 {
+			return .Err(BrokerError.InvalidConfig("defaultKeepAliveSec must be >= 0"))
+		}
+		if self.maxPublishPerSec < 0 {
+			return .Err(BrokerError.InvalidConfig("maxPublishPerSec must be >= 0"))
+		}
+		.Ok(.())
+	}
+}
+
+fun ConstantTimeBytesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	let lenA = a.Len()
+	let lenB = b.Len()
+	var diff: I64 = lenA ^ lenB
+	let maxLen = if lenA > lenB { lenA } else { lenB }
+	var i: I64 = 0
+	for i < maxLen {
+		let ba: I64 = if i < lenA { a[i] as I64 } else { 0 }
+		let bb: I64 = if i < lenB { b[i] as I64 } else { 0 }
+		diff = diff | ba ^ bb
+		i += 1
+	}
+	diff == 0
+}
+
+/// Builds a Fail-Closed `AuthHook` backed by a snapshot of `users` using constant-time password comparison.
+pub fun StaticUsersAuth(users: Map[String, String]) -> AuthHook {
+	let snapshot = Map[String, String].New()
+	for u, p in users {
+		snapshot.Set(u, p)
+	}
+	(_clientId: String, username: ?String, password: ?List[U8]) => {
+		let user = match username {
+			.Some(u) => u
+			.None => return false
+		}
+		let pass = match password {
+			.Some(p) => p
+			.None => return false
+		}
+		match snapshot.Get(user) {
+			.Some(expected) => ConstantTimeBytesEq(pass.AsSlice(), expected.Bytes())
+			.None => {
+				_ = ConstantTimeBytesEq(pass.AsSlice(), b"")
+				false
+			}
+		}
+	}
+}

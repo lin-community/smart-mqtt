@@ -1,0 +1,86 @@
+//! Performance benchmarks for `smart-mqtt@0.1.0` (Spec 61 §2).
+
+@file:When(BuildTarget.IS_TEST)
+
+import mqtt
+import smart_socket
+import std.testing
+
+@Bench
+fun BenchTopicTrieMatch10K(b: ^testing.Bench) {
+	let trie = TopicTrie.New()
+	var i: I64 = 0
+	for i < 10_000 {
+		let mod = i % 4
+		let filter = if mod == 0 {
+			"fleet/zone" + (i % 20).ToString() + "/dev" + (i % 50).ToString() + "/temp"
+		} else if mod == 1 {
+			"fleet/zone" + (i % 20).ToString() + "/+/temp"
+		} else if mod == 2 {
+			"fleet/zone" + (i % 20).ToString() + "/#"
+		} else {
+			"other/site" + (i % 50).ToString() + "/metrics"
+		}
+		_ = trie.Subscribe(i + 1, filter, 0u8, 10)
+		i += 1
+	}
+	b.Iter(() => {
+		let hits = trie.Match("fleet/zone7/dev12/temp")
+		b.Keep(hits.Len())
+	})
+}
+
+@Bench
+fun BenchBrokerBroadcastQoS0_100(b: ^testing.Bench) {
+	// Benchmarks the SharedBytes 1-encode N-subscriber fan-out path across 100 queues.
+	let payload = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		payload.Push(b'm')
+		i += 1
+	}
+	let queues = List[smart_socket.WriteBuffer].WithCapacity(100)
+	let batchBuf = box List[U8].WithCapacity(2048)
+	let carry = box Option[smart_socket.WriteItem].None
+	i = 0
+	for i < 100 {
+		queues.Push(smart_socket.WriteBuffer.New(8, 65_536, .DropNewest))
+		i += 1
+	}
+	b.SetBytes(100 * 1024)
+	b.Iter(() => {
+		var pkt = match mqtt.EncodePacket(.Publish(mqtt.PublishPacket{
+			dup: false
+			qos: .AtMostOnce
+			retain: false
+			topic: "bench/fanout"
+			packetId: 0u16
+			payload: payload
+			properties: []
+		}), .V311) {
+			.Ok(bytes) => bytes
+			.Err(_) => return
+		}
+		let shared = smart_socket.SharedBytes.FromOwned(var pkt)
+		var q: I64 = 0
+		for q < 100 {
+			_ = queues[q].EnqueueShared(shared, false)
+			q += 1
+		}
+		var drained: I64 = 0
+		q = 0
+		for q < 100 {
+			match queues[q].TryDrainWriteBatch(var *batchBuf, var *carry) {
+				.Single(p, _) => {
+					drained += p.Len()
+				}
+				.Coalesced(_, _) => {
+					drained += (*batchBuf).Len()
+				}
+				.Closed => {}
+			}
+			q += 1
+		}
+		b.Keep(drained)
+	})
+}

@@ -1,0 +1,626 @@
+//! End-to-end loopback TCP & TLS 1.3 adversarial/interop tests (Spec 61 §2).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import mqtt
+import std.crypto
+import std.net
+import std.sync
+import std.testing
+import std.time
+import std.tls
+
+fun DerWrap(tag: U8, body: Slice[U8]) -> List[U8] {
+	let n = body.Len()
+	let out = List[U8].WithCapacity(n + 5)
+	out.Push(tag)
+	if n < 128 {
+		out.Push(n as U8)
+	} else if n < 256 {
+		out.Push(0x81u8)
+		out.Push(n as U8)
+	} else {
+		out.Push(0x82u8)
+		out.Push((n >> 8 & 0xff) as U8)
+		out.Push((n & 0xff) as U8)
+	}
+	out.AppendSlice(body)
+	out
+}
+
+fun BuildSelfSignedEd25519CertDer(seed: Array[U8, 32]) -> List[U8] {
+	let pubKey = crypto.Ed25519PublicKey(seed)
+	let ver = DerWrap(0xa0u8, DerWrap(0x02u8, b"\x02").AsSlice())
+	let serial = DerWrap(0x02u8, b"\x01")
+	let edAlg = DerWrap(0x30u8, DerWrap(0x06u8, b"\x2b\x65\x70").AsSlice())
+	let cnAtv = List[U8].WithCapacity(24)
+	cnAtv.AppendSlice(DerWrap(0x06u8, b"\x55\x04\x03").AsSlice())
+	cnAtv.AppendSlice(DerWrap(0x0cu8, b"localhost").AsSlice())
+	let name = DerWrap(0x30u8, DerWrap(0x31u8, DerWrap(0x30u8, cnAtv.AsSlice()).AsSlice()).AsSlice())
+	let valBody = List[U8].WithCapacity(32)
+	valBody.AppendSlice(DerWrap(0x17u8, b"200101000000Z").AsSlice())
+	valBody.AppendSlice(DerWrap(0x17u8, b"350101000000Z").AsSlice())
+	let validity = DerWrap(0x30u8, valBody.AsSlice())
+	let pkBits = List[U8].WithCapacity(33)
+	pkBits.Push(0u8)
+	pkBits.AppendSlice(pubKey.AsSlice())
+	let spkiBody = List[U8].WithCapacity(48)
+	spkiBody.AppendSlice(edAlg.AsSlice())
+	spkiBody.AppendSlice(DerWrap(0x03u8, pkBits.AsSlice()).AsSlice())
+	let spki = DerWrap(0x30u8, spkiBody.AsSlice())
+	let bcExtBody = List[U8].WithCapacity(24)
+	bcExtBody.AppendSlice(DerWrap(0x06u8, b"\x55\x1d\x13").AsSlice())
+	bcExtBody.AppendSlice(DerWrap(0x04u8, DerWrap(0x30u8, DerWrap(0x01u8, b"\xff").AsSlice()).AsSlice()).AsSlice())
+	let bcExt = DerWrap(0x30u8, bcExtBody.AsSlice())
+	let sanExtBody = List[U8].WithCapacity(32)
+	sanExtBody.AppendSlice(DerWrap(0x06u8, b"\x55\x1d\x11").AsSlice())
+	sanExtBody.AppendSlice(DerWrap(0x04u8, DerWrap(0x30u8, DerWrap(0x82u8, b"localhost").AsSlice()).AsSlice()).AsSlice())
+	let sanExt = DerWrap(0x30u8, sanExtBody.AsSlice())
+	let extsList = List[U8].WithCapacity(64)
+	extsList.AppendSlice(bcExt.AsSlice())
+	extsList.AppendSlice(sanExt.AsSlice())
+	let exts = DerWrap(0xa3u8, DerWrap(0x30u8, extsList.AsSlice()).AsSlice())
+	let tbsBody = List[U8].WithCapacity(256)
+	tbsBody.AppendSlice(ver.AsSlice())
+	tbsBody.AppendSlice(serial.AsSlice())
+	tbsBody.AppendSlice(edAlg.AsSlice())
+	tbsBody.AppendSlice(name.AsSlice())
+	tbsBody.AppendSlice(validity.AsSlice())
+	tbsBody.AppendSlice(name.AsSlice())
+	tbsBody.AppendSlice(spki.AsSlice())
+	tbsBody.AppendSlice(exts.AsSlice())
+	let tbs = DerWrap(0x30u8, tbsBody.AsSlice())
+	let sig = crypto.Ed25519Sign(seed, tbs.AsSlice())
+	let sigBits = List[U8].WithCapacity(65)
+	sigBits.Push(0u8)
+	sigBits.AppendSlice(sig.AsSlice())
+	let certBody = List[U8].WithCapacity(tbs.Len() + 96)
+	certBody.AppendSlice(tbs.AsSlice())
+	certBody.AppendSlice(edAlg.AsSlice())
+	certBody.AppendSlice(DerWrap(0x03u8, sigBits.AsSlice()).AsSlice())
+	DerWrap(0x30u8, certBody.AsSlice())
+}
+
+fun StartTestBroker(opts: BrokerOptions) -> Broker ! BrokerError {
+	var b = Broker.New(opts)
+	try b.Start()
+	.Ok(b)
+}
+
+fun ConnectClient(port: U16, clientId: String, proto: mqtt.ProtocolVersion, timeoutMs: I64) -> mqtt.Client ! mqtt.MqttError {
+	var opts = mqtt.Options.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port as I64
+	opts.clientId = clientId
+	opts.protocol = proto
+	opts.readTimeoutMs = timeoutMs
+	opts.writeTimeoutMs = timeoutMs
+	mqtt.Client.ConnectWithOptions(opts)
+}
+
+fun ReadTlsPacket(var ts: tls.TlsStream, var dec: mqtt.Decoder) -> mqtt.Packet ! mqtt.MqttError {
+	for true {
+		if let .Some(pkt) = try dec.DecodeNext() {
+			return .Ok(pkt)
+		}
+		let buf: List[U8] = []
+		match ts.Read(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 { return .Err(mqtt.MqttError.Incomplete("EOF")) }
+				dec.Feed(buf)
+			}
+			.Err(e) => return .Err(mqtt.MqttError.Io(e.ToString()))
+		}
+	}
+	.Err(mqtt.MqttError.Incomplete("EOF"))
+}
+
+// Spec 61 #1: Real mqtt.Client V311 interop (SUB, QoS 0/1 PUB, PUBACK, PING, DISCONNECT).
+@Test
+fun TestInteropV311(t: ^testing.Test) {
+	var broker = t.AssertOk(StartTestBroker(BrokerOptions{ listenAddr: "127.0.0.1:0" }))
+	defer {
+		broker.Stop()
+	}
+	let port = broker.BoundPort()
+
+	var sub = t.AssertOk(ConnectClient(port, "v311-sub", .V311, 2_000))
+	defer {
+		sub.Close()
+	}
+	t.Equal(t.AssertOk(sub.Subscribe("home/living/#", .AtLeastOnce)), 1u8)
+
+	var pubCli = t.AssertOk(ConnectClient(port, "v311-pub", .V311, 2_000))
+	defer {
+		pubCli.Close()
+	}
+	_ = t.AssertOk(pubCli.PublishString("home/living/temp", "22.5", .AtMostOnce, false))
+	let m0 = t.AssertOk(sub.NextMessage())
+	t.Equal(m0.topic, "home/living/temp")
+	t.Equal(m0.PayloadString(), "22.5")
+	t.Equal(m0.qos.ToU8(), 0u8)
+
+	_ = t.AssertOk(pubCli.PublishString("home/living/hum", "55", .AtLeastOnce, false))
+	let m1 = t.AssertOk(sub.NextMessage())
+	t.Equal(m1.topic, "home/living/hum")
+	t.Equal(m1.PayloadString(), "55")
+	t.Equal(m1.qos.ToU8(), 1u8)
+
+	_ = t.AssertOk(sub.Ping())
+	_ = t.AssertOk(pubCli.Disconnect())
+	_ = t.AssertOk(sub.Disconnect())
+}
+
+// Spec 61 #2: V5 interop with User Property + raw TCP sticky CONNECT(V5)+SUBSCRIBE(V5).
+@Test
+fun TestInteropV5AndStickyPacket(t: ^testing.Test) {
+	var broker = t.AssertOk(StartTestBroker(BrokerOptions{ listenAddr: "127.0.0.1:0" }))
+	defer {
+		broker.Stop()
+	}
+	let port = broker.BoundPort()
+
+	var sub = t.AssertOk(ConnectClient(port, "v5-sub", .V5, 2_000))
+	defer {
+		sub.Close()
+	}
+	t.Equal(t.AssertOk(sub.Subscribe("v5/events", .AtMostOnce)), 0u8)
+
+	var pubCli = t.AssertOk(ConnectClient(port, "v5-pub", .V5, 2_000))
+	defer {
+		pubCli.Close()
+	}
+	_ = t.AssertOk(pubCli.PublishWithProperties("v5/events", mqtt.StringToBytes("hi-v5"), .AtMostOnce, false, [mqtt.Property.User("env", "prod")]))
+	let got = t.AssertOk(sub.NextMessage())
+	t.Equal(got.PayloadString(), "hi-v5")
+	t.Assert(got.properties.Len() >= 1)
+
+	// Pack V5 CONNECT and V5 SUBSCRIBE into a single raw TCP Write!
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + port.ToString()))
+	var raw = t.AssertOk(net.TcpStream.Connect(addr))
+	raw.SetReadTimeout(time.Duration.FromMillis(2_000))
+	defer {
+		raw.Close()
+	}
+
+	var cPkt = mqtt.ConnectPacket.New("v5-sticky")
+	cPkt.protocol = .V5
+	let wireConnect = t.AssertOk(mqtt.EncodePacket(.Connect(cPkt), .V5))
+	let wireSub = t.AssertOk(mqtt.EncodePacket(.Subscribe(mqtt.SubscribePacket{
+		packetId: 7u16
+		topics: [mqtt.TopicFilter.New("sticky/ok", .AtLeastOnce)]
+		properties: []
+	}), .V5))
+	let sticky = List[U8].WithCapacity(wireConnect.Len() + wireSub.Len())
+	sticky.AppendSlice(wireConnect.AsSlice())
+	sticky.AppendSlice(wireSub.AsSlice())
+	_ = t.AssertOk(raw.Write(sticky.AsSlice()))
+
+	var dec = mqtt.Decoder.New(.V5)
+	var sawConnAck = false
+	var sawSubAck = false
+	for !sawConnAck || !sawSubAck {
+		if let .Some(pkt) = t.AssertOk(dec.DecodeNext()) {
+			match pkt {
+				.ConnAck(ca) => {
+					t.Equal(ca.returnCode, 0u8)
+					sawConnAck = true
+				}
+				.SubAck(sa) => {
+					t.Equal(sa.packetId, 7u16)
+					t.Equal(sa.returnCodes[0], 1u8)
+					sawSubAck = true
+				}
+				_ => t.Fail("unexpected packet during sticky V5 upgrade")
+			}
+			continue
+		}
+		let buf: List[U8] = []
+		let n = t.AssertOk(raw.Read(buf, 4096))
+		t.Assert(n > 0)
+		dec.Feed(buf)
+	}
+}
+
+// Spec 61 #3: Native TLS 1.3 MQTTS end-to-end encrypted round-trip.
+// Note: mqtt@0.1.1 Options lacks built-in TLS fields, so we drive std.tls.TlsStream + mqtt codec directly.
+@Test
+fun TestTls13MqttsRoundTrip(t: ^testing.Test) {
+	var seed: Array[U8, 32] = Array.Zero()
+	seed[0] = 0x13u8
+	seed[1] = 0x37u8
+	seed[31] = 0x99u8
+	let certDer = BuildSelfSignedEd25519CertDer(seed)
+	let tlsCfg = tls.TlsServerConfig{ certChainDer: [certDer]; privateKey: .Some(.Ed25519(seed)); alpn: [] }
+	var broker = t.AssertOk(StartTestBroker(BrokerOptions{ listenAddr: "127.0.0.1:0"; tlsServer: .Some(tlsCfg) }))
+	defer {
+		broker.Stop()
+	}
+
+	let cert = t.AssertOk(crypto.X509Cert.ParseDer(certDer.AsSlice()))
+	let cliCfg = tls.TlsConfig{
+		serverName: "localhost"
+		alpn: []
+		customRoots: [cert]
+		insecureSkipVerify: false
+	}
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + broker.BoundPort().ToString()))
+	let tcp = t.AssertOk(net.TcpStream.Connect(addr))
+	var ts = t.AssertOk(tls.TlsStream.ConnectWith(tcp, cliCfg))
+	ts.SetReadTimeout(time.Duration.FromMillis(2_000))
+	defer {
+		ts.Close()
+	}
+
+	var dec = mqtt.Decoder.New(.V311)
+	let cWire = t.AssertOk(mqtt.EncodePacket(.Connect(mqtt.ConnectPacket.New("tls-cli")), .V311))
+	_ = t.AssertOk(ts.Write(cWire.AsSlice()))
+	match t.AssertOk(ReadTlsPacket(var ts, var dec)) {
+		.ConnAck(ca) => t.Equal(ca.returnCode, 0u8)
+		_ => t.Fail("expected CONNACK over TLS 1.3")
+	}
+	let sWire = t.AssertOk(mqtt.EncodePacket(.Subscribe(mqtt.SubscribePacket{
+		packetId: 1u16
+		topics: [mqtt.TopicFilter.New("secure/data", .AtMostOnce)]
+		properties: []
+	}), .V311))
+	_ = t.AssertOk(ts.Write(sWire.AsSlice()))
+	match t.AssertOk(ReadTlsPacket(var ts, var dec)) {
+		.SubAck(sa) => t.Equal(sa.returnCodes[0], 0u8)
+		_ => t.Fail("expected SUBACK over TLS 1.3")
+	}
+	let pWire = t.AssertOk(mqtt.EncodePacket(.Publish(mqtt.PublishPacket.FromString("secure/data", "tls-secret", .AtMostOnce, false, 0u16)), .V311))
+	_ = t.AssertOk(ts.Write(pWire.AsSlice()))
+	match t.AssertOk(ReadTlsPacket(var ts, var dec)) {
+		.Publish(p) => t.Equal(p.PayloadString(), "tls-secret")
+		_ => t.Fail("expected PUBLISH over TLS 1.3")
+	}
+}
+
+// Spec 61 #4, #5, #6: Live wildcards/dedup, $SYS isolation, Retain lifecycle.
+@Test
+fun TestLiveWildcardsSysAndRetain(t: ^testing.Test) {
+	var broker = t.AssertOk(StartTestBroker(BrokerOptions{ listenAddr: "127.0.0.1:0" }))
+	defer {
+		broker.Stop()
+	}
+	let port = broker.BoundPort()
+
+	var pubCli = t.AssertOk(ConnectClient(port, "pub-wsr", .V311, 2_000))
+	defer {
+		pubCli.Close()
+	}
+	var sub = t.AssertOk(ConnectClient(port, "sub-wsr", .V311, 1_000))
+	defer {
+		sub.Close()
+	}
+
+	_ = t.AssertOk(sub.SubscribeMany([mqtt.TopicFilter.New("s/+", .AtMostOnce), mqtt.TopicFilter.New("s/#", .AtLeastOnce), mqtt.TopicFilter.New("#", .AtMostOnce), mqtt.TopicFilter.New("+/stats", .AtMostOnce)]))
+	// Dedup: only 1 message with upgraded QoS 1.
+	_ = t.AssertOk(pubCli.PublishString("s/x", "dedup", .AtLeastOnce, false))
+	let dMsg = t.AssertOk(sub.NextMessage())
+	t.Equal(dMsg.PayloadString(), "dedup")
+	t.Equal(dMsg.qos.ToU8(), 1u8)
+
+	// $SYS isolation: must not reach `#` or `+/stats`.
+	_ = t.AssertOk(pubCli.PublishString("$SYS/stats", "hidden", .AtMostOnce, false))
+	_ = t.AssertOk(pubCli.PublishString("normal/stats", "visible", .AtMostOnce, false))
+	let next = t.AssertOk(sub.NextMessage())
+	t.Equal(next.topic, "normal/stats")
+
+	// Retain lifecycle.
+	_ = t.AssertOk(pubCli.PublishString("cfg/mode", "turbo", .AtMostOnce, true))
+	var late1 = t.AssertOk(ConnectClient(port, "late-1", .V311, 500))
+	defer {
+		late1.Close()
+	}
+	_ = t.AssertOk(late1.Subscribe("cfg/mode", .AtMostOnce))
+	let retMsg = t.AssertOk(late1.NextMessage())
+	t.Equal(retMsg.PayloadString(), "turbo")
+	t.Assert(retMsg.retain)
+
+	// Clear retain with empty payload.
+	_ = t.AssertOk(pubCli.Publish("cfg/mode", [], .AtMostOnce, true))
+	var late2 = t.AssertOk(ConnectClient(port, "late-2", .V311, 200))
+	defer {
+		late2.Close()
+	}
+	_ = t.AssertOk(late2.Subscribe("cfg/mode", .AtMostOnce))
+	_ = t.AssertErr(late2.NextMessage())
+}
+
+// Spec 61 #7 & #8: Will trigger on abrupt close, suppressed on DISCONNECT & ClientId takeover.
+@Test
+fun TestWillAndClientIdTakeover(t: ^testing.Test) {
+	var broker = t.AssertOk(StartTestBroker(BrokerOptions{ listenAddr: "127.0.0.1:0" }))
+	defer {
+		broker.Stop()
+	}
+	let port = broker.BoundPort()
+
+	var watcher = t.AssertOk(ConnectClient(port, "watcher", .V311, 1_500))
+	defer {
+		watcher.Close()
+	}
+	_ = t.AssertOk(watcher.Subscribe("status/#", .AtMostOnce))
+
+	// A: abrupt close -> Will fires.
+	var optsA = mqtt.Options.Default()
+	optsA.host = "127.0.0.1"
+	optsA.port = port as I64
+	optsA.clientId = "will-a"
+	optsA.will = .Some(mqtt.WillMessage.FromString("status/a", "a-dead", .AtMostOnce, false))
+	var cliA = t.AssertOk(mqtt.Client.ConnectWithOptions(optsA))
+	cliA.Close()
+	let willA = t.AssertOk(watcher.NextMessage())
+	t.Equal(willA.topic, "status/a")
+	t.Equal(willA.PayloadString(), "a-dead")
+
+	// C: clean DISCONNECT -> Will suppressed.
+	var optsC = mqtt.Options.Default()
+	optsC.host = "127.0.0.1"
+	optsC.port = port as I64
+	optsC.clientId = "will-c"
+	optsC.will = .Some(mqtt.WillMessage.FromString("status/c", "c-dead", .AtMostOnce, false))
+	var cliC = t.AssertOk(mqtt.Client.ConnectWithOptions(optsC))
+	_ = t.AssertOk(cliC.Disconnect())
+
+	// Takeover: old holds same ClientId with Will; new kicks old without firing Will.
+	var optsOld = mqtt.Options.Default()
+	optsOld.host = "127.0.0.1"
+	optsOld.port = port as I64
+	optsOld.clientId = "dup-id"
+	optsOld.readTimeoutMs = 500
+	optsOld.will = .Some(mqtt.WillMessage.FromString("status/dup", "dup-dead", .AtMostOnce, false))
+	var oldCli = t.AssertOk(mqtt.Client.ConnectWithOptions(optsOld))
+	defer {
+		oldCli.Close()
+	}
+	_ = t.AssertOk(oldCli.Subscribe("dm/dup", .AtMostOnce))
+
+	var newCli = t.AssertOk(ConnectClient(port, "dup-id", .V311, 1_000))
+	defer {
+		newCli.Close()
+	}
+	_ = t.AssertOk(newCli.Subscribe("dm/dup", .AtMostOnce))
+
+	time.SleepMillis(80)
+	_ = t.AssertOk(watcher.PublishString("dm/dup", "for-new", .AtMostOnce, false))
+	let newMsg = t.AssertOk(newCli.NextMessage())
+	t.Equal(newMsg.PayloadString(), "for-new")
+	_ = t.AssertErr(oldCli.NextMessage())
+
+	// Verify neither C's nor old's Will reached watcher.
+	watcher.SetReadTimeoutMs(200)
+	_ = t.AssertErr(watcher.NextMessage())
+}
+
+// Spec 61 #9: Auth & ACL Fail-Closed with distinct V311 / V5 reason codes.
+@Test
+fun TestAuthAndAclFailClosed(t: ^testing.Test) {
+	let users = Map[String, String].New()
+	users.Set("alice", "pass1")
+	let opts = BrokerOptions{ listenAddr: "127.0.0.1:0"; allowAnonymous: true }
+	var broker = Broker.New(opts).WithAuth(StaticUsersAuth(users)).WithAcl((_cid, user, topic, isPub) => {
+		match user {
+			.Some(u) => {
+				if u == "alice" {
+					if isPub { return topic != "forbidden/pub" }
+					return topic != "forbidden/sub"
+				}
+				false
+			}
+			.None => false
+		}
+	})
+	_ = t.AssertOk(broker.Start())
+	defer {
+		broker.Stop()
+	}
+	let port = broker.BoundPort()
+
+	// V311 anonymous rejected with 0x04.
+	match ConnectClient(port, "anon-3", .V311, 1_000) {
+		.Err(e) => t.Equal(e.code, 0x04u8)
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("expected V311 auth reject")
+		}
+	}
+	// V5 bad password rejected with 0x86.
+	var badV5 = mqtt.Options.Default()
+	badV5.host = "127.0.0.1"
+	badV5.port = port as I64
+	badV5.clientId = "bad-5"
+	badV5.protocol = .V5
+	badV5.SetAuth("alice", "wrong")
+	match mqtt.Client.ConnectWithOptions(badV5) {
+		.Err(e) => t.Equal(e.code, 0x86u8)
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("expected V5 auth reject")
+		}
+	}
+
+	// Authorized V311 alice: forbidden/sub -> 0x80.
+	var a3Opts = mqtt.Options.Default()
+	a3Opts.host = "127.0.0.1"
+	a3Opts.port = port as I64
+	a3Opts.clientId = "alice-3"
+	a3Opts.readTimeoutMs = 500
+	a3Opts.SetAuth("alice", "pass1")
+	var a3 = t.AssertOk(mqtt.Client.ConnectWithOptions(a3Opts))
+	defer {
+		a3.Close()
+	}
+	t.Equal(t.AssertOk(a3.Subscribe("forbidden/sub", .AtMostOnce)), 0x80u8)
+
+	// Authorized V5 alice: forbidden/sub -> 0x87.
+	var a5Opts = mqtt.Options.Default()
+	a5Opts.host = "127.0.0.1"
+	a5Opts.port = port as I64
+	a5Opts.clientId = "alice-5"
+	a5Opts.protocol = .V5
+	a5Opts.readTimeoutMs = 500
+	a5Opts.SetAuth("alice", "pass1")
+	var a5 = t.AssertOk(mqtt.Client.ConnectWithOptions(a5Opts))
+	defer {
+		a5.Close()
+	}
+	t.Equal(t.AssertOk(a5.Subscribe("forbidden/sub", .AtMostOnce)), 0x87u8)
+	t.Equal(t.AssertOk(a5.Subscribe("allowed/ok", .AtMostOnce)), 0u8)
+	// Unauthorized publish does not leak.
+	_ = t.AssertOk(a5.PublishString("forbidden/pub", "nope", .AtMostOnce, false))
+	_ = t.AssertErr(a5.NextMessage())
+}
+
+// Spec 61 #10 & #11 & #12: Security guards, KeepAlive timeout Will, PublishLocal.
+@Test
+fun TestSecurityKeepAliveAndPublishLocal(t: ^testing.Test) {
+	var broker = t.AssertOk(StartTestBroker(BrokerOptions{ listenAddr: "127.0.0.1:0"; maxClients: 3; maxPacketBytes: 128 }))
+	defer {
+		broker.Stop()
+	}
+	let port = broker.BoundPort()
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + port.ToString()))
+
+	// Non-CONNECT first packet closed immediately.
+	var r1 = t.AssertOk(net.TcpStream.Connect(addr))
+	r1.SetReadTimeout(time.Duration.FromMillis(500))
+	let pingWire = t.AssertOk(mqtt.EncodePacket(.PingReq, .V311))
+	_ = t.AssertOk(r1.Write(pingWire.AsSlice()))
+	let out1: List[U8] = []
+	let n1 = match r1.Read(out1, 16) {
+		.Ok(n) => n
+		.Err(_) => 0
+	}
+	t.Equal(n1, 0)
+	r1.Close()
+
+	// Oversized VarInt bomb rejected & closed.
+	var r2 = t.AssertOk(net.TcpStream.Connect(addr))
+	r2.SetReadTimeout(time.Duration.FromMillis(500))
+	let bomb: Array[U8, 4] = [0x30u8, 0x80u8, 0x80u8, 0x01u8]
+	_ = t.AssertOk(r2.Write(bomb.AsSlice()))
+	let out2: List[U8] = []
+	let n2 = match r2.Read(out2, 16) {
+		.Ok(n) => n
+		.Err(_) => 0
+	}
+	t.Equal(n2, 0)
+	r2.Close()
+
+	// KeepAlive timeout (1s -> kicked after ~1.5s) triggers Will + PublishLocal works.
+	var watcher = t.AssertOk(ConnectClient(port, "ka-watch", .V311, 2_500))
+	defer {
+		watcher.Close()
+	}
+	_ = t.AssertOk(watcher.Subscribe("local/#", .AtMostOnce))
+	_ = t.AssertOk(watcher.Subscribe("ka/dead", .AtMostOnce))
+	_ = t.AssertOk(broker.PublishLocal("local/evt", mqtt.StringToBytes("in-proc"), false))
+	let loc = t.AssertOk(watcher.NextMessage())
+	t.Equal(loc.topic, "local/evt")
+	t.Equal(loc.PayloadString(), "in-proc")
+
+	var kaOpts = mqtt.Options.Default()
+	kaOpts.host = "127.0.0.1"
+	kaOpts.port = port as I64
+	kaOpts.clientId = "ka-idle"
+	kaOpts.keepAlive = 1u16
+	kaOpts.will = .Some(mqtt.WillMessage.FromString("ka/dead", "timed-out", .AtMostOnce, false))
+	var idleCli = t.AssertOk(mqtt.Client.ConnectWithOptions(kaOpts))
+	defer {
+		idleCli.Close()
+	}
+	let kaMsg = t.AssertOk(watcher.NextMessage())
+	t.Equal(kaMsg.topic, "ka/dead")
+	t.Equal(kaMsg.PayloadString(), "timed-out")
+}
+
+// Spec 61 #14 & #15: 100 concurrent subscribers SharedBytes 4 KiB fan-out + Stop() <= 300ms.
+@Test
+fun TestBroadcast100Subscribers4KiBAndFastStop(t: ^testing.Test) {
+	var broker = t.AssertOk(StartTestBroker(BrokerOptions{ listenAddr: "127.0.0.1:0"; maxClients: 200 }))
+	let port = broker.BoundPort()
+
+	let nSubs: I64 = 100
+	let payload = List[U8].WithCapacity(4096)
+	var pi: I64 = 0
+	for pi < 4096 {
+		payload.Push((pi % 251) as U8)
+		pi += 1
+	}
+
+	let ready = box atomic.I64.New(0)
+	let gotOk = box atomic.I64.New(0)
+	let wg = sync.WaitGroup.New()
+
+	var i: I64 = 0
+	for i < nSubs {
+		let idx = i
+		wg.Add(1)
+		_ = spawn {
+			match ConnectClient(port, "fan-" + idx.ToString(), .V311, 5_000) {
+				.Ok(c) => {
+					var cli = c
+					match cli.Subscribe("fanout/4k", .AtMostOnce) {
+						.Ok(_) => {
+							_ = (*ready).FetchAdd(1)
+							match cli.NextMessage() {
+								.Ok(msg) => {
+									if msg.payload.Len() == 4096 && msg.payload[0] == 0u8 && msg.payload[4095] == (4095 % 251) as U8 {
+										_ = (*gotOk).FetchAdd(1)
+									}
+								}
+								.Err(_) => {}
+							}
+						}
+						.Err(_) => {}
+					}
+					cli.Close()
+				}
+				.Err(_) => {}
+			}
+			wg.Done()
+		}
+		i += 1
+	}
+	var waited: I64 = 0
+	for (*ready).Load() < nSubs && waited < 5_000 {
+		time.SleepMillis(10)
+		waited += 10
+	}
+	t.Equal((*ready).Load(), nSubs)
+	_ = t.AssertOk(broker.PublishLocal("fanout/4k", payload, false))
+	wg.Wait()
+	t.Equal((*gotOk).Load(), nSubs)
+
+	let t0 = time.Instant.Now()
+	broker.Stop()
+	let stopMs = t0.Elapsed().AsMillis()
+	t.Assert(stopMs <= 300, "Stop() exceeded 300ms: " + stopMs.ToString() + "ms")
+}
+
+// Spec 61 #10 (maxClients): connections beyond maxClients are rejected.
+@Test
+fun TestMaxClientsRejected(t: ^testing.Test) {
+	var broker = t.AssertOk(StartTestBroker(BrokerOptions{ listenAddr: "127.0.0.1:0"; maxClients: 2 }))
+	defer {
+		broker.Stop()
+	}
+	let port = broker.BoundPort()
+
+	var c1 = t.AssertOk(ConnectClient(port, "mc-1", .V311, 1_000))
+	defer {
+		c1.Close()
+	}
+	var c2 = t.AssertOk(ConnectClient(port, "mc-2", .V311, 1_000))
+	defer {
+		c2.Close()
+	}
+
+	_ = t.AssertErr(ConnectClient(port, "mc-3", .V311, 500))
+}
