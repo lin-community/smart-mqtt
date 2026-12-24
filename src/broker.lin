@@ -188,6 +188,11 @@ def Broker {
 						}
 						match other {
 							.Publish(p) => HandlePublish(rt, conn, p)
+							.PubAck(pa) => {
+								if pa.packetId == 0u16 {
+									session.Close(true)
+								}
+							}
 							.Subscribe(s) => HandleSubscribe(rt, conn, s)
 							.Unsubscribe(u) => HandleUnsubscribe(rt, conn, u)
 							.PingReq => SendPacket(session, .PingResp, (*conn).Protocol())
