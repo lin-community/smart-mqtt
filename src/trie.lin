@@ -260,6 +260,43 @@ fun RemoveFromTrie(state: ^TrieState, node: ^TrieNode, levels: List[String], dep
 	}
 }
 
+struct TopicSpan {
+	start: I64
+	end: I64
+}
+
+fun MatchNodeSpans(
+	node: ^TrieNode,
+	raw: Slice[U8],
+	spans: Array[TopicSpan, 16],
+	count: I64,
+	depth: I64,
+	best: Map[I64, U8],
+) {
+	let isSysAtRoot = depth == 0 && spans[0].end > spans[0].start && raw[spans[0].start] == b'$'
+	if !isSysAtRoot {
+		CollectMultiSubs(node, best)
+	}
+	if depth == count {
+		CollectSubs(node, best)
+		return
+	}
+	if (*node).children.Len() > 0 {
+		let sp = spans[depth]
+		let seg = String.FromBytes(raw[sp.start..sp.end])
+		match (*node).children.Get(seg) {
+			.Some(child) => MatchNodeSpans(child, raw, spans, count, depth + 1, best)
+			.None => {}
+		}
+	}
+	if !isSysAtRoot {
+		match (*node).singleWild {
+			.Some(wild) => MatchNodeSpans(wild, raw, spans, count, depth + 1, best)
+			.None => {}
+		}
+	}
+}
+
 /// Thread-safe MQTT topic wildcard subscription tree.
 pub struct TopicTrie {
 	state: Mutex[TrieState]
@@ -385,6 +422,36 @@ def TopicTrie {
 	///
 	/// Deduplicates by `sessionId` and keeps the highest matched QoS for each client.
 	pub fun Match(self, topic: String) -> List[SubscriberEntry] {
+		let raw = topic.Bytes()
+		let n = raw.Len()
+		var spans = Array[TopicSpan, 16].Zero()
+		var count: I64 = 0
+		var start: I64 = 0
+		var i: I64 = 0
+		var overflow = false
+		for i < n {
+			if raw[i] == b'/' {
+				if count >= 16 {
+					overflow = true
+					break
+				}
+				spans[count] = TopicSpan{ start: start; end: i }
+				count += 1
+				start = i + 1
+			}
+			i += 1
+		}
+		if !overflow && count < 16 {
+			spans[count] = TopicSpan{ start: start; end: n }
+			count += 1
+			let best = Map[I64, U8].New()
+			self.state.With { st => MatchNodeSpans((*st).root, raw, spans, count, 0, best) }
+			let out = List[SubscriberEntry].WithCapacity(best.Len())
+			for sid, qos in best {
+				out.Push(SubscriberEntry{ sessionId: sid; qos: qos })
+			}
+			return out
+		}
 		let levels = SplitTopicLevels(topic)
 		self.state.With { st =>
 			let best = Map[I64, U8].New()
