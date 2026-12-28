@@ -204,7 +204,11 @@ fun TestStaticUsersAuthConstantTime(t: ^testing.Test) {
 
 @Test
 fun TestCliArgParsing(t: ^testing.Test) {
-	let good = t.AssertOk(ParseCliArgs(["smart-mqtt", "--listen", "127.0.0.1:1883", "--tls-listen=:8883", "--cert", "cert.pem", "--key", "key.pem", "--allow-anonymous=false", "--user", "alice:pw123", "--max-clients", "500", "--max-packet-bytes=2048"]))
+	let good = t.AssertOk(ParseCliArgs([
+		"smart-mqtt", "--listen", "127.0.0.1:1883", "--tls-listen=:8883", "--cert", "cert.pem",
+		"--key", "key.pem", "--allow-anonymous=false", "--user", "alice:pw123", "--max-clients",
+		"500", "--max-packet-bytes=2048",
+	]))
 	t.Equal(good.listenAddr, "127.0.0.1:1883")
 	t.Equal(good.tlsListenAddr, ":8883")
 	t.Equal(good.certPath, "cert.pem")

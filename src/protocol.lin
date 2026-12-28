@@ -29,7 +29,9 @@ fun PeekRemainingLength(buf: smart_socket.ReadBuffer) -> PeekVarInt {
 			return .Err(smart_socket.SocketError.New(.Protocol, "non-minimal MQTT variable byte integer"))
 		}
 		value += (b & 0x7F) * multiplier
-		if b & 0x80 == 0 { return .Ok(value, count) }
+		if (b & 0x80) == 0 {
+			return .Ok(value, count)
+		}
 		if count >= 4 {
 			return .Err(smart_socket.SocketError.New(.Protocol, "malformed MQTT variable byte integer exceeds 4 bytes"))
 		}
@@ -43,11 +45,17 @@ fun PeekRemainingLength(buf: smart_socket.ReadBuffer) -> PeekVarInt {
 /// Rejects packets whose declared Remaining Length exceeds `maxPacketBytes` before
 /// allocating any frame buffer.
 pub fun MqttProtocol(version: mqtt.ProtocolVersion, maxPacketBytes: I64) -> smart_socket.Protocol[mqtt.Packet] {
-	let limit = if maxPacketBytes > 0 { maxPacketBytes } else { 1_048_576 }
+	let limit = if maxPacketBytes > 0 {
+		maxPacketBytes
+	} else {
+		1_048_576
+	}
 
 	smart_socket.Protocol[mqtt.Packet]{
 		decode: (var buf) => {
-			if buf.ReadableLen() < 2 { return .Ok(.None) }
+			if buf.ReadableLen() < 2 {
+				return .Ok(.None)
+			}
 			let remInfo = PeekRemainingLength(buf)
 			let .(remainingLen, varIntBytes) = match remInfo {
 				.Incomplete => return .Ok(.None)
@@ -55,13 +63,18 @@ pub fun MqttProtocol(version: mqtt.ProtocolVersion, maxPacketBytes: I64) -> smar
 				.Err(e) => return .Err(e)
 			}
 			if remainingLen > limit {
-				return .Err(smart_socket.SocketError.New(.LimitExceeded, "MQTT packet remaining length ${remainingLen} exceeds maxPacketBytes ${limit}"))
+				return .Err(smart_socket.SocketError.New(
+					.LimitExceeded,
+					"MQTT packet remaining length ${remainingLen} exceeds maxPacketBytes ${limit}",
+				))
 			}
 			let totalLen = 1 + varIntBytes + remainingLen
 			if totalLen > buf.MaxBytes() {
 				return .Err(smart_socket.SocketError.New(.LimitExceeded, "MQTT packet size ${totalLen} exceeds read buffer budget"))
 			}
-			if buf.ReadableLen() < totalLen { return .Ok(.None) }
+			if buf.ReadableLen() < totalLen {
+				return .Ok(.None)
+			}
 
 			let frame = List[U8].WithCapacity(totalLen)
 			frame.AppendSlice(buf.PeekSlice(0, totalLen))

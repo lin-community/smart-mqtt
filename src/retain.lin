@@ -44,7 +44,11 @@ def RetainStore {
 	/// Creates a `RetainStore` with hard limits on entry count and payload size.
 	pub fun New(maxMessages: I64, maxPayloadBytes: I64) -> RetainStore {
 		let maxM = if maxMessages >= 0 { maxMessages } else { 0 }
-		let maxP = if maxPayloadBytes >= 0 { maxPayloadBytes } else { 0 }
+		let maxP = if maxPayloadBytes >= 0 {
+			maxPayloadBytes
+		} else {
+			0
+		}
 		RetainStore{
 			state: Mutex[RetainState].New(RetainState{
 				entries: Map[String, RetainedMessage].New()
@@ -57,8 +61,14 @@ def RetainStore {
 	/// Stores or deletes a retained message.
 	///
 	/// An empty payload deletes any existing retained message for `topic`.
-	pub fun Set(self, topic: String, payload: List[U8], qos: mqtt.QoS, properties: List[mqtt.Property]) -> Unit ! BrokerError {
-		self.state.With((st) => {
+	pub fun Set(
+		self,
+		topic: String,
+		payload: List[U8],
+		qos: mqtt.QoS,
+		properties: List[mqtt.Property],
+	) -> Unit ! BrokerError {
+		self.state.With { st =>
 			if payload.Len() == 0 {
 				_ = (*st).entries.Delete(topic)
 				return .Ok(.())
@@ -76,12 +86,12 @@ def RetainStore {
 				properties: CloneProps(properties)
 			})
 			.Ok(.())
-		})
+		}
 	}
 
 	/// Returns snapshots of all retained messages matching `filter` (with `$SYS` isolation).
 	pub fun MatchFilter(self, filter: String) -> List[RetainedMessage] {
-		self.state.With((st) => {
+		self.state.With { st =>
 			let out = List[RetainedMessage].New()
 			for topic, msg in (*st).entries {
 				if TopicMatchesFilter(topic, filter) {
@@ -94,16 +104,16 @@ def RetainStore {
 				}
 			}
 			out
-		})
+		}
 	}
 
 	/// Returns the number of currently stored retained messages.
 	pub fun Count(self) -> I64 {
-		self.state.With((st) => (*st).entries.Len())
+		self.state.With(st => (*st).entries.Len())
 	}
 
 	/// Removes all retained messages.
 	pub fun Clear(self) {
-		self.state.With((st) => { (*st).entries.Clear() })
+		self.state.With { st => (*st).entries.Clear() }
 	}
 }

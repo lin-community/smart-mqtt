@@ -24,10 +24,10 @@ fun BenchTopicTrieMatch10K(b: ^testing.Bench) {
 		_ = trie.Subscribe(i + 1, filter, 0u8, 10)
 		i += 1
 	}
-	b.Iter(() => {
+	b.Iter { =>
 		let hits = trie.Match("fleet/zone7/dev12/temp")
 		b.Keep(hits.Len())
-	})
+	}
 }
 
 @Bench
@@ -48,16 +48,19 @@ fun BenchBrokerBroadcastQoS0_100(b: ^testing.Bench) {
 		i += 1
 	}
 	b.SetBytes(100 * 1024)
-	b.Iter(() => {
-		var pkt = match mqtt.EncodePacket(.Publish(mqtt.PublishPacket{
-			dup: false
-			qos: .AtMostOnce
-			retain: false
-			topic: "bench/fanout"
-			packetId: 0u16
-			payload: payload
-			properties: []
-		}), .V311) {
+	b.Iter { =>
+		var pkt = match mqtt.EncodePacket(
+			.Publish(mqtt.PublishPacket{
+				dup: false
+				qos: .AtMostOnce
+				retain: false
+				topic: "bench/fanout"
+				packetId: 0u16
+				payload: payload
+				properties: []
+			}),
+			.V311,
+		) {
 			.Ok(bytes) => bytes
 			.Err(_) => return
 		}
@@ -82,5 +85,5 @@ fun BenchBrokerBroadcastQoS0_100(b: ^testing.Bench) {
 			q += 1
 		}
 		b.Keep(drained)
-	})
+	}
 }

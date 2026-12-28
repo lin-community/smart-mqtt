@@ -109,20 +109,30 @@ pub fun ValidateTopicFilter(filter: String, maxBytes: I64, maxLevels: I64) -> Un
 pub fun TopicMatchesFilter(topic: String, filter: String) -> Bool {
 	let tLevels = SplitTopicLevels(topic)
 	let fLevels = SplitTopicLevels(filter)
-	if tLevels.Len() == 0 || fLevels.Len() == 0 { return false }
+	if tLevels.Len() == 0 || fLevels.Len() == 0 {
+		return false
+	}
 
 	let topicIsSys = tLevels[0].Len() > 0 && tLevels[0].ByteAt(0) == b'$'
 	let filterIsSys = fLevels[0].Len() > 0 && fLevels[0].ByteAt(0) == b'$'
 	// MQTT-4.7.2-1: leading `+` or `#` MUST NOT match `$`-prefixed topics.
-	if topicIsSys && !filterIsSys { return false }
+	if topicIsSys && !filterIsSys {
+		return false
+	}
 
 	var ti: I64 = 0
 	var fi: I64 = 0
 	for fi < fLevels.Len() {
 		let fseg = fLevels[fi]
-		if fseg == "#" { return true }
-		if ti >= tLevels.Len() { return false }
-		if fseg != "+" && fseg != tLevels[ti] { return false }
+		if fseg == "#" {
+			return true
+		}
+		if ti >= tLevels.Len() {
+			return false
+		}
+		if fseg != "+" && fseg != tLevels[ti] {
+			return false
+		}
 		ti += 1
 		fi += 1
 	}
@@ -272,7 +282,7 @@ def TopicTrie {
 	/// Enforces `maxSubsPerClient` only when inserting a new filter for `sessionId`.
 	pub fun Subscribe(self, sessionId: I64, filter: String, qos: U8, maxSubsPerClient: I64) -> Unit ! BrokerError {
 		let levels = SplitTopicLevels(filter)
-		self.state.With((st) => {
+		self.state.With { st =>
 			let clientSubs = match (*st).byClient.Get(sessionId) {
 				.Some(m) => m
 				.None => {
@@ -286,10 +296,10 @@ def TopicTrie {
 				return .Err(BrokerError.LimitExceeded("client exceeded maxSubscriptionsPerClient"))
 			}
 			clientSubs.Set(filter, qos)
-
 			var cur = (*st).root
 			var i: I64 = 0
 			for i < levels.Len() {
+
 				let seg = levels[i]
 				if seg == "#" {
 					let existed = (*cur).multiSubs.Has(sessionId)
@@ -328,13 +338,13 @@ def TopicTrie {
 				(*st).subCount += 1
 			}
 			.Ok(.())
-		})
+		}
 	}
 
 	/// Removes a client's subscription to `filter` and prunes empty trie branches.
 	pub fun Unsubscribe(self, sessionId: I64, filter: String) -> Bool {
 		let levels = SplitTopicLevels(filter)
-		self.state.With((st) => {
+		self.state.With { st =>
 			match (*st).byClient.Get(sessionId) {
 				.Some(m) => {
 					_ = m.Delete(filter)
@@ -345,12 +355,12 @@ def TopicTrie {
 				.None => return false
 			}
 			RemoveFromTrie(st, (*st).root, levels, 0, sessionId)
-		})
+		}
 	}
 
 	/// Removes all subscriptions owned by `sessionId` and prunes empty trie branches.
 	pub fun RemoveClient(self, sessionId: I64) {
-		self.state.With((st) => {
+		self.state.With { st =>
 			let filters = match (*st).byClient.Get(sessionId) {
 				.Some(m) => {
 					let out = List[String].WithCapacity(m.Len())
@@ -368,7 +378,7 @@ def TopicTrie {
 				_ = RemoveFromTrie(st, (*st).root, levels, 0, sessionId)
 				i += 1
 			}
-		})
+		}
 	}
 
 	/// Matches a concrete publish `topic` against all subscriptions.
@@ -376,7 +386,7 @@ def TopicTrie {
 	/// Deduplicates by `sessionId` and keeps the highest matched QoS for each client.
 	pub fun Match(self, topic: String) -> List[SubscriberEntry] {
 		let levels = SplitTopicLevels(topic)
-		self.state.With((st) => {
+		self.state.With { st =>
 			let best = Map[I64, U8].New()
 			MatchNode((*st).root, levels, 0, best)
 			let out = List[SubscriberEntry].WithCapacity(best.Len())
@@ -384,16 +394,16 @@ def TopicTrie {
 				out.Push(SubscriberEntry{ sessionId: sid; qos: qos })
 			}
 			out
-		})
+		}
 	}
 
 	/// Returns the number of active non-root trie nodes (`0` when fully drained).
 	pub fun ActiveNodes(self) -> I64 {
-		self.state.With((st) => (*st).nodeCount)
+		self.state.With(st => (*st).nodeCount)
 	}
 
 	/// Returns the total number of active `(sessionId, filter)` subscription entries.
 	pub fun ActiveSubscriptions(self) -> I64 {
-		self.state.With((st) => (*st).subCount)
+		self.state.With(st => (*st).subCount)
 	}
 }

@@ -21,11 +21,7 @@ struct ConnState {
 
 def ConnState {
 	fun Protocol(self) -> mqtt.ProtocolVersion {
-		if self.isV5.Load() {
-			.V5
-		} else {
-			.V311
-		}
+		if self.isV5.Load() { .V5 } else { .V311 }
 	}
 
 	fun NextPacketId(self) -> U16 {
@@ -84,11 +80,20 @@ fun SendPacket(session: smart_socket.Session, pkt: mqtt.Packet, version: mqtt.Pr
 }
 
 fun SendConnAckAndClose(session: smart_socket.Session, code: U8, version: mqtt.ProtocolVersion) {
-	SendPacket(session, .ConnAck(mqtt.ConnAckPacket{ sessionPresent: false; returnCode: code; properties: [] }), version)
+	SendPacket(
+		session,
+		.ConnAck(mqtt.ConnAckPacket{ sessionPresent: false; returnCode: code; properties: [] }),
+		version,
+	)
 	session.Close(false)
 }
 
-fun BuildQos0Shared(topic: String, payload: List[U8], props: List[mqtt.Property], version: mqtt.ProtocolVersion) -> ?smart_socket.SharedBytes {
+fun BuildQos0Shared(
+	topic: String,
+	payload: List[U8],
+	props: List[mqtt.Property],
+	version: mqtt.ProtocolVersion,
+) -> ?smart_socket.SharedBytes {
 	let pkt = mqtt.Packet.Publish(mqtt.PublishPacket{
 		dup: false
 		qos: .AtMostOnce
@@ -107,7 +112,14 @@ fun BuildQos0Shared(topic: String, payload: List[U8], props: List[mqtt.Property]
 	}
 }
 
-fun SendSharedLazy(session: smart_socket.Session, var slot: ?smart_socket.SharedBytes, topic: String, payload: List[U8], props: List[mqtt.Property], version: mqtt.ProtocolVersion) {
+fun SendSharedLazy(
+	session: smart_socket.Session,
+	var slot: ?smart_socket.SharedBytes,
+	topic: String,
+	payload: List[U8],
+	props: List[mqtt.Property],
+	version: mqtt.ProtocolVersion,
+) {
 	match slot {
 		.Some(sh) => {
 			_ = session.WriteShared(sh)
@@ -124,13 +136,20 @@ fun SendSharedLazy(session: smart_socket.Session, var slot: ?smart_socket.Shared
 	}
 }
 
-fun RoutePublish(rt: ^BrokerRuntime, topic: String, payload: List[U8], pubQos: mqtt.QoS, retain: Bool, props: List[mqtt.Property]) {
+fun RoutePublish(
+	rt: ^BrokerRuntime,
+	topic: String,
+	payload: List[U8],
+	pubQos: mqtt.QoS,
+	retain: Bool,
+	props: List[mqtt.Property],
+) {
 	if retain {
 		_ = (*rt).retain.Set(topic, payload, pubQos, props)
 	}
 	let matches = (*rt).trie.Match(topic)
 	if matches.Len() > 0 {
-		let targets = (*rt).connsBySid.With((m) => {
+		let targets = (*rt).connsBySid.With { m =>
 			let out = List[MatchedTarget].WithCapacity(matches.Len())
 			var i: I64 = 0
 			for i < matches.Len() {
@@ -141,7 +160,7 @@ fun RoutePublish(rt: ^BrokerRuntime, topic: String, payload: List[U8], pubQos: m
 				i += 1
 			}
 			out
-		})
+		}
 		let pubQosU8 = pubQos.ToU8()
 		var v311Shared: ?smart_socket.SharedBytes = .None
 		var v5Shared: ?smart_socket.SharedBytes = .None
@@ -192,7 +211,15 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 	var assignedId = false
 	if cid.Len() == 0 {
 		if !c.cleanSession {
-			SendConnAckAndClose(session, if isV5 { CONNACK_V5_CLIENT_ID_INVALID } else { CONNACK_V311_ID_REJECTED }, ver)
+			SendConnAckAndClose(
+				session,
+				if isV5 {
+					CONNACK_V5_CLIENT_ID_INVALID
+				} else {
+					CONNACK_V311_ID_REJECTED
+				},
+				ver,
+			)
 			return
 		}
 		cid = "smqtt-" + session.Id().ToString()
@@ -204,7 +231,15 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 			match ValidateTopicName(w.topic, (*rt).opts.maxTopicBytes, (*rt).opts.maxTopicLevels) {
 				.Ok(_) => {}
 				.Err(_) => {
-					SendConnAckAndClose(session, if isV5 { CONNACK_V5_NOT_AUTHORIZED } else { CONNACK_V311_NOT_AUTHORIZED }, ver)
+					SendConnAckAndClose(
+						session,
+						if isV5 {
+							CONNACK_V5_NOT_AUTHORIZED
+						} else {
+							CONNACK_V311_NOT_AUTHORIZED
+						},
+						ver,
+					)
 					return
 				}
 			}
@@ -216,13 +251,29 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 	match (*rt).authHook {
 		.Some(hook) => {
 			if !hook(cid, c.username, c.password) {
-				SendConnAckAndClose(session, if isV5 { CONNACK_V5_BAD_CREDENTIALS } else { CONNACK_V311_BAD_CREDENTIALS }, ver)
+				SendConnAckAndClose(
+					session,
+					if isV5 {
+						CONNACK_V5_BAD_CREDENTIALS
+					} else {
+						CONNACK_V311_BAD_CREDENTIALS
+					},
+					ver,
+				)
 				return
 			}
 		}
 		.None => {
 			if !(*rt).opts.allowAnonymous {
-				SendConnAckAndClose(session, if isV5 { CONNACK_V5_NOT_AUTHORIZED } else { CONNACK_V311_NOT_AUTHORIZED }, ver)
+				SendConnAckAndClose(
+					session,
+					if isV5 {
+						CONNACK_V5_NOT_AUTHORIZED
+					} else {
+						CONNACK_V311_NOT_AUTHORIZED
+					},
+					ver,
+				)
 				return
 			}
 		}
@@ -243,7 +294,7 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 	(*conn).connected.Store(true)
 
 	// MQTT-3.1.4-2: suppress old connection's Will before closing on ClientId takeover.
-	let kicked: ?^ConnState = (*rt).clientsById.With((m) => {
+	let kicked: ?^ConnState = (*rt).clientsById.With { m =>
 		let prev = (*m).Get(cid)
 		match prev {
 			.Some(oldConn) => {
@@ -255,7 +306,7 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 		}
 		(*m).Set(cid, conn)
 		prev
-	})
+	}
 	match kicked {
 		.Some(oldConn) => {
 			if (*oldConn).session.Id() != session.Id() {
@@ -270,11 +321,19 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 	if isV5 && assignedId {
 		caProps.Push(.Utf8String(mqtt.PROP_ASSIGNED_CLIENT_IDENTIFIER, cid))
 	}
-	SendPacket(session, .ConnAck(mqtt.ConnAckPacket{
-		sessionPresent: false
-		returnCode: if isV5 { CONNACK_V5_SUCCESS } else { CONNACK_V311_ACCEPTED }
-		properties: caProps
-	}), ver)
+	SendPacket(
+		session,
+		.ConnAck(mqtt.ConnAckPacket{
+			sessionPresent: false
+			returnCode: if isV5 {
+				CONNACK_V5_SUCCESS
+			} else {
+				CONNACK_V311_ACCEPTED
+			}
+			properties: caProps
+		}),
+		ver,
+	)
 
 	match (*rt).onConnect {
 		.Some(cb) => cb((*conn).Info())
@@ -303,7 +362,11 @@ fun HandleSubscribe(rt: ^BrokerRuntime, conn: ^ConnState, sub: mqtt.SubscribePac
 			}
 		}
 		if !valid {
-			codes.Push(if isV5 { SUBACK_V5_TOPIC_FILTER_INVALID } else { SUBACK_V311_FAILURE })
+			codes.Push(if isV5 {
+				SUBACK_V5_TOPIC_FILTER_INVALID
+			} else {
+				SUBACK_V311_FAILURE
+			})
 			i += 1
 			continue
 		}
@@ -315,7 +378,11 @@ fun HandleSubscribe(rt: ^BrokerRuntime, conn: ^ConnState, sub: mqtt.SubscribePac
 			.None => {}
 		}
 		if !allowed {
-			codes.Push(if isV5 { SUBACK_V5_NOT_AUTHORIZED } else { SUBACK_V311_FAILURE })
+			codes.Push(if isV5 {
+				SUBACK_V5_NOT_AUTHORIZED
+			} else {
+				SUBACK_V311_FAILURE
+			})
 			i += 1
 			continue
 		}
@@ -327,7 +394,11 @@ fun HandleSubscribe(rt: ^BrokerRuntime, conn: ^ConnState, sub: mqtt.SubscribePac
 				grantedFilters.Push(SubscribedFilter{ filter: tf.filter; qos: grantedQos })
 			}
 			.Err(_) => {
-				codes.Push(if isV5 { SUBACK_V5_NOT_AUTHORIZED } else { SUBACK_V311_FAILURE })
+				codes.Push(if isV5 {
+					SUBACK_V5_NOT_AUTHORIZED
+				} else {
+					SUBACK_V311_FAILURE
+				})
 			}
 		}
 		i += 1
@@ -344,16 +415,28 @@ fun HandleSubscribe(rt: ^BrokerRuntime, conn: ^ConnState, sub: mqtt.SubscribePac
 			let msg = retained[ri]
 			let pubQos = msg.qos.ToU8()
 			let effQos = if pubQos < gf.qos { pubQos } else { gf.qos }
-			let pktId = if effQos > 0u8 { (*conn).NextPacketId() } else { 0u16 }
-			SendPacket(session, .Publish(mqtt.PublishPacket{
-				dup: false
-				qos: if effQos > 0u8 { .AtLeastOnce } else { .AtMostOnce }
-				retain: true
-				topic: msg.topic
-				packetId: pktId
-				payload: msg.payload
-				properties: if isV5 { msg.properties } else { [] }
-			}), ver)
+			let pktId = if effQos > 0u8 {
+				(*conn).NextPacketId()
+			} else {
+				0u16
+			}
+			SendPacket(
+				session,
+				.Publish(mqtt.PublishPacket{
+					dup: false
+					qos: if effQos > 0u8 {
+						.AtLeastOnce
+					} else {
+						.AtMostOnce
+					}
+					retain: true
+					topic: msg.topic
+					packetId: pktId
+					payload: msg.payload
+					properties: if isV5 { msg.properties } else { [] }
+				}),
+				ver,
+			)
 			ri += 1
 		}
 		fi += 1
@@ -374,7 +457,11 @@ fun HandleUnsubscribe(rt: ^BrokerRuntime, conn: ^ConnState, unsub: mqtt.Unsubscr
 		}
 		i += 1
 	}
-	SendPacket(session, .UnsubAck(mqtt.UnsubAckPacket{ packetId: unsub.packetId; reasonCodes: codes; properties: [] }), ver)
+	SendPacket(
+		session,
+		.UnsubAck(mqtt.UnsubAckPacket{ packetId: unsub.packetId; reasonCodes: codes; properties: [] }),
+		ver,
+	)
 }
 
 fun HandlePublish(rt: ^BrokerRuntime, conn: ^ConnState, pubPkt: mqtt.PublishPacket) {
@@ -385,7 +472,9 @@ fun HandlePublish(rt: ^BrokerRuntime, conn: ^ConnState, pubPkt: mqtt.PublishPack
 
 	match (*rt).rateLimiter {
 		.Some(rl) => {
-			if !rl.AllowMessage(sid) { return }
+			if !rl.AllowMessage(sid) {
+				return
+			}
 		}
 		.None => {}
 	}
@@ -404,11 +493,15 @@ fun HandlePublish(rt: ^BrokerRuntime, conn: ^ConnState, pubPkt: mqtt.PublishPack
 				match pubPkt.qos {
 					.AtLeastOnce => {
 						if isV5 {
-							SendPacket(session, .PubAck(mqtt.PubAckPacket{
-								packetId: pubPkt.packetId
-								reasonCode: PUBACK_V5_NOT_AUTHORIZED
-								properties: []
-							}), ver)
+							SendPacket(
+								session,
+								.PubAck(mqtt.PubAckPacket{
+									packetId: pubPkt.packetId
+									reasonCode: PUBACK_V5_NOT_AUTHORIZED
+									properties: []
+								}),
+								ver,
+							)
 						} else {
 							session.Close(true)
 						}
@@ -422,7 +515,11 @@ fun HandlePublish(rt: ^BrokerRuntime, conn: ^ConnState, pubPkt: mqtt.PublishPack
 	}
 	match pubPkt.qos {
 		.AtLeastOnce => {
-			SendPacket(session, .PubAck(mqtt.PubAckPacket{ packetId: pubPkt.packetId; reasonCode: 0x00u8; properties: [] }), ver)
+			SendPacket(
+				session,
+				.PubAck(mqtt.PubAckPacket{ packetId: pubPkt.packetId; reasonCode: 0x00u8; properties: [] }),
+				ver,
+			)
 		}
 		.AtMostOnce => {}
 	}
@@ -436,11 +533,11 @@ fun HandlePublish(rt: ^BrokerRuntime, conn: ^ConnState, pubPkt: mqtt.PublishPack
 fun HandleSessionClosed(rt: ^BrokerRuntime, session: smart_socket.Session) {
 	let sid = session.Id()
 	(*rt).trie.RemoveClient(sid)
-	let connOpt = (*rt).connsBySid.With((m) => {
+	let connOpt = (*rt).connsBySid.With { m =>
 		let c = (*m).Get(sid)
 		_ = (*m).Delete(sid)
 		c
-	})
+	}
 	match (*rt).rateLimiter {
 		.Some(rl) => rl.RemoveSession(sid)
 		.None => {}
@@ -449,10 +546,12 @@ fun HandleSessionClosed(rt: ^BrokerRuntime, session: smart_socket.Session) {
 		.Some(c) => c
 		.None => return
 	}
-	if !(*conn).connected.Load() { return }
+	if !(*conn).connected.Load() {
+		return
+	}
 	let cid = (*conn).clientId.Get()
 	let user = (*conn).username.Get()
-	(*rt).clientsById.With((m) => {
+	(*rt).clientsById.With { m =>
 		match (*m).Get(cid) {
 			.Some(cur) => {
 				if (*cur).session.Id() == sid {
@@ -461,7 +560,7 @@ fun HandleSessionClosed(rt: ^BrokerRuntime, session: smart_socket.Session) {
 			}
 			.None => {}
 		}
-	})
+	}
 	// MQTT-3.1.2-8: only fire Will if disconnect was NOT graceful and NOT suppressed by takeover/Stop().
 	let graceful = (*conn).suppressWill.Load()
 	if !graceful && !(*rt).stopping.Load() {
@@ -494,15 +593,17 @@ fun RunKeepAliveReaper(rt: ^BrokerRuntime) {
 			.Closed => break
 			.Empty => {}
 		}
-		if (*rt).stopping.Load() { break }
+		if (*rt).stopping.Load() {
+			break
+		}
 		let now = smart_socket.NowMs()
-		let snapshot = (*rt).connsBySid.With((m) => {
+		let snapshot = (*rt).connsBySid.With { m =>
 			let out = List[^ConnState].WithCapacity((*m).Len())
 			for _, c in *m {
 				out.Push(c)
 			}
 			out
-		})
+		}
 		var i: I64 = 0
 		for i < snapshot.Len() {
 			let c = snapshot[i]

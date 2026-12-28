@@ -8,10 +8,21 @@ import std.os
 import std.tls
 
 fun Usage() -> String {
-	"smart-mqtt 0.1.0 - Pure-Lin lightweight MQTT 3.1.1 / 5.0 broker\n" + "usage: smart-mqtt [options]\n" + "  --listen <addr>             TCP listen address (default: 0.0.0.0:1883)\n" + "  --tls-listen <addr>         Optional TLS 1.3 listen address (e.g. :8883)\n" + "  --cert <path>               PEM certificate chain file for TLS\n" + "  --key <path>                PEM private key file for TLS\n" + "  --allow-anonymous[=bool]    Allow unauthenticated clients (default: true)\n" + "  --user <user:pass>          Add static user credential (repeatable; forces auth)\n" + "  --max-clients <n>           Maximum concurrent clients (default: 10000)\n" + "  --max-packet-bytes <n>      Maximum MQTT packet remaining length (default: 1048576)\n" + "  --version, -v               Print version and exit\n" + "  --help, -h                  Print this help message\n"
+	"smart-mqtt 0.1.1 - Pure-Lin lightweight MQTT 3.1.1 / 5.0 broker\n" +
+		"usage: smart-mqtt [options]\n" +
+		"  --listen <addr>             TCP listen address (default: 0.0.0.0:1883)\n" +
+		"  --tls-listen <addr>         Optional TLS 1.3 listen address (e.g. :8883)\n" +
+		"  --cert <path>               PEM certificate chain file for TLS\n" +
+		"  --key <path>                PEM private key file for TLS\n" +
+		"  --allow-anonymous[=bool]    Allow unauthenticated clients (default: true)\n" +
+		"  --user <user:pass>          Add static user credential (repeatable; forces auth)\n" +
+		"  --max-clients <n>           Maximum concurrent clients (default: 10000)\n" +
+		"  --max-packet-bytes <n>      Maximum MQTT packet remaining length (default: 1048576)\n" +
+		"  --version, -v               Print version and exit\n" +
+		"  --help, -h                  Print this help message\n"
 }
 
-fun LoadTlsConfig(certPath: String, keyPath: String) -> tls.TlsServerConfig ! String {
+fun LoadTlsConfig(certPath: String, keyPath: String) -> tls.ServerConfig ! String {
 	let certBytes = match fs.ReadBytes(certPath) {
 		.Ok(b) => b
 		.Err(e) => return .Err("failed to read certificate '" + certPath + "': " + e.ToString())
@@ -20,7 +31,7 @@ fun LoadTlsConfig(certPath: String, keyPath: String) -> tls.TlsServerConfig ! St
 		.Ok(b) => b
 		.Err(e) => return .Err("failed to read private key '" + keyPath + "': " + e.ToString())
 	}
-	match tls.TlsServerConfig.FromPem(certBytes.AsSlice(), keyBytes.AsSlice()) {
+	match tls.ServerConfig.FromPem(certBytes.AsSlice(), keyBytes.AsSlice()) {
 		.Ok(cfg) => .Ok(cfg)
 		.Err(e) => .Err("failed to parse TLS PEM credentials: " + e.ToString())
 	}
@@ -39,11 +50,11 @@ pub fun Main() {
 		return
 	}
 	if cfg.showVersion {
-		os.WriteStdout("smart-mqtt 0.1.0\n")
+		os.WriteStdout("smart-mqtt 0.1.1\n")
 		return
 	}
 
-	var plainOpts = smart_mqtt.BrokerOptions{
+	let plainOpts = smart_mqtt.BrokerOptions{
 		listenAddr: cfg.listenAddr
 		maxClients: cfg.maxClients
 		maxPacketBytes: cfg.maxPacketBytes
@@ -63,7 +74,7 @@ pub fun Main() {
 				os.Exit(2)
 			}
 		}
-		var tlsOpts = smart_mqtt.BrokerOptions{
+		let tlsOpts = smart_mqtt.BrokerOptions{
 			listenAddr: cfg.tlsListenAddr
 			maxClients: cfg.maxClients
 			maxPacketBytes: cfg.maxPacketBytes
@@ -82,7 +93,10 @@ pub fun Main() {
 			}
 		}
 		os.WriteStdout("smart-mqtt listening on tls://" + cfg.tlsListenAddr + " (port " + tlsBroker.BoundPort().ToString() + ")\n")
-		os.WriteStdout("smart-mqtt listening on tcp://" + cfg.listenAddr + " (max-clients=" + cfg.maxClients.ToString() + ", max-packet-bytes=" + cfg.maxPacketBytes.ToString() + ", allow-anonymous=" + cfg.allowAnonymous.ToString() + ", users=" + cfg.users.Len().ToString() + ")\n")
+		os.WriteStdout("smart-mqtt listening on tcp://" + cfg.listenAddr + " (max-clients=" +
+			cfg.maxClients.ToString() + ", max-packet-bytes=" + cfg.maxPacketBytes.ToString() +
+			", allow-anonymous=" + cfg.allowAnonymous.ToString() + ", users=" +
+			cfg.users.Len().ToString() + ")\n")
 		os.FlushStdout()
 		match plainBroker.Serve() {
 			.Ok(_) => {}
@@ -96,7 +110,10 @@ pub fun Main() {
 		return
 	}
 
-	os.WriteStdout("smart-mqtt listening on tcp://" + cfg.listenAddr + " (max-clients=" + cfg.maxClients.ToString() + ", max-packet-bytes=" + cfg.maxPacketBytes.ToString() + ", allow-anonymous=" + cfg.allowAnonymous.ToString() + ", users=" + cfg.users.Len().ToString() + ")\n")
+	os.WriteStdout("smart-mqtt listening on tcp://" + cfg.listenAddr + " (max-clients=" +
+		cfg.maxClients.ToString() + ", max-packet-bytes=" + cfg.maxPacketBytes.ToString() +
+		", allow-anonymous=" + cfg.allowAnonymous.ToString() + ", users=" +
+		cfg.users.Len().ToString() + ")\n")
 	os.FlushStdout()
 	match plainBroker.Serve() {
 		.Ok(_) => {}

@@ -70,7 +70,10 @@ def Broker {
 	}
 
 	/// Installs a pluggable transport handshake adapter (e.g. TLCP or custom encrypted transport).
-	pub fun WithTransportAdapter(self, adapter: (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError) -> Broker {
+	pub fun WithTransportAdapter(
+		self,
+		adapter: (net.TcpStream) -> smart_socket.CustomTransport ! smart_socket.SocketError,
+	) -> Broker {
 		Broker{
 			opts: self.opts
 			authHook: self.authHook
@@ -141,7 +144,17 @@ def Broker {
 		}
 		try self.opts.Validate()
 		let .(host, port) = try ParseListenAddr(self.opts.listenAddr)
-		let rl: ?smart_socket.RateLimiterPlugin[mqtt.Packet] = if self.opts.maxPublishPerSec > 0 { .Some(smart_socket.RateLimiterPlugin[mqtt.Packet].New(self.opts.maxPublishPerSec as F64, self.opts.maxPublishPerSec as F64, 0.0, 0.0, false)) } else { .None }
+		let rl: ?smart_socket.RateLimiterPlugin[mqtt.Packet] = if self.opts.maxPublishPerSec > 0 {
+			.Some(smart_socket.RateLimiterPlugin[mqtt.Packet].New(
+				self.opts.maxPublishPerSec as F64,
+				self.opts.maxPublishPerSec as F64,
+				0.0,
+				0.0,
+				false,
+			))
+		} else {
+			.None
+		}
 		let rt = box BrokerRuntime{
 			opts: self.opts
 			authHook: self.authHook
@@ -160,7 +173,11 @@ def Broker {
 			wg: sync.WaitGroup.New()
 		}
 
-		let maxBuf = if self.opts.maxPacketBytes + 16 > 65_536 { self.opts.maxPacketBytes + 16 } else { 65_536 }
+		let maxBuf = if self.opts.maxPacketBytes + 16 > 65_536 {
+			self.opts.maxPacketBytes + 16
+		} else {
+			65_536
+		}
 		let readChunk = if maxBuf < 16_384 { maxBuf } else { 16_384 }
 		let sockOpts = smart_socket.ServerOptions{
 			readBufferBytes: readChunk
@@ -171,7 +188,7 @@ def Broker {
 		let baseProto = MqttProtocol(.V311, self.opts.maxPacketBytes)
 		let proc = smart_socket.MessageProcessor[mqtt.Packet]{
 			process: (session, pkt) => {
-				let connOpt = (*rt).connsBySid.With((m) => (*m).Get(session.Id()))
+				let connOpt = (*rt).connsBySid.With(m => (*m).Get(session.Id()))
 				let conn = match connOpt {
 					.Some(c) => c
 					.None => {
@@ -211,24 +228,27 @@ def Broker {
 			}
 		}
 
-		var server = smart_socket.QuickServer[mqtt.Packet].New(baseProto, proc).WithOptions(sockOpts).WithProtocolFactory((session) => {
-			let sw = smart_socket.SwitchableProtocol[mqtt.Packet].New(MqttProtocol(.V311, (*rt).opts.maxPacketBytes))
-			let conn = box ConnState{
-				session: session
-				switcher: sw
-				connectedAtMs: smart_socket.NowMs()
-				connected: atomic.Bool.New(false)
-				isV5: atomic.Bool.New(false)
-				suppressWill: atomic.Bool.New(false)
-				keepAliveTimeoutMs: atomic.I64.New(0)
-				nextPacketId: atomic.I64.New(0)
-				clientId: Mutex[String].New("")
-				username: Mutex[?String].New(.None)
-				will: Mutex[?mqtt.WillMessage].New(.None)
+		var server = smart_socket.QuickServer[mqtt.Packet]
+			.New(baseProto, proc)
+			.WithOptions(sockOpts)
+			.WithProtocolFactory { session =>
+				let sw = smart_socket.SwitchableProtocol[mqtt.Packet].New(MqttProtocol(.V311, (*rt).opts.maxPacketBytes))
+				let conn = box ConnState{
+					session: session
+					switcher: sw
+					connectedAtMs: smart_socket.NowMs()
+					connected: atomic.Bool.New(false)
+					isV5: atomic.Bool.New(false)
+					suppressWill: atomic.Bool.New(false)
+					keepAliveTimeoutMs: atomic.I64.New(0)
+					nextPacketId: atomic.I64.New(0)
+					clientId: Mutex[String].New("")
+					username: Mutex[?String].New(.None)
+					will: Mutex[?mqtt.WillMessage].New(.None)
+				}
+				(*rt).connsBySid.With { m => (*m).Set(session.Id(), conn) }
+				sw.AsProtocol()
 			}
-			(*rt).connsBySid.With((m) => { (*m).Set(session.Id(), conn) })
-			sw.AsProtocol()
-		})
 		match self.transportAdapter {
 			.Some(adapter) => {
 				server = server.WithTransportAdapter(adapter)
@@ -270,13 +290,13 @@ def Broker {
 			.Some(r) => {
 				if (*r).stopping.CompareExchange(false, true) {
 					_ = (*r).stopCh.TrySend(true)
-					let active = (*r).connsBySid.With((m) => {
+					let active = (*r).connsBySid.With { m =>
 						let out = List[^ConnState].WithCapacity((*m).Len())
 						for _, c in *m {
 							out.Push(c)
 						}
 						out
-					})
+					}
 					var i: I64 = 0
 					for i < active.Len() {
 						(*active[i]).suppressWill.Store(true)
@@ -335,7 +355,7 @@ def Broker {
 		}
 		match self.rt {
 			.Some(r) => BrokerStats{
-				activeClients: (*r).clientsById.With((m) => (*m).Len())
+				activeClients: (*r).clientsById.With(m => (*m).Len())
 				totalAccepted: mon.totalAccepted
 				totalRejected: mon.totalRejected
 				messagesIn: mon.messagesIn

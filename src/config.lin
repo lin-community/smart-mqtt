@@ -69,7 +69,7 @@ pub struct BrokerOptions {
 	pub defaultKeepAliveSec: I64 = 60
 	pub allowAnonymous: Bool = true
 	pub maxPublishPerSec: I64 = 0
-	pub tlsServer: ?tls.TlsServerConfig = .None
+	pub tlsServer: ?tls.ServerConfig = .None
 }
 
 /// Parses `"host:port"`, `":port"`, or `"[ipv6]:port"` into `(host, port)`.
@@ -108,7 +108,11 @@ pub fun ParseListenAddr(addr: String) -> struct(String, U16) ! BrokerError {
 		if lastColon < 0 || lastColon + 1 >= n {
 			return .Err(BrokerError.InvalidConfig("listenAddr must be host:port or :port: " + addr))
 		}
-		host = if lastColon == 0 { "0.0.0.0" } else { String.FromBytes(addr.Bytes()[0..lastColon]) }
+		host = if lastColon == 0 {
+			"0.0.0.0"
+		} else {
+			String.FromBytes(addr.Bytes()[0..lastColon])
+		}
 		portStr = String.FromBytes(addr.Bytes()[lastColon + 1..n])
 	}
 	var portVal: I64 = 0
@@ -174,7 +178,7 @@ fun ConstantTimeBytesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
 	for i < maxLen {
 		let ba: I64 = if i < lenA { a[i] as I64 } else { 0 }
 		let bb: I64 = if i < lenB { b[i] as I64 } else { 0 }
-		diff = diff | ba ^ bb
+		diff = diff | (ba ^ bb)
 		i += 1
 	}
 	diff == 0
