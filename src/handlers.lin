@@ -25,7 +25,7 @@ def ConnState {
 	}
 
 	fun NextPacketId(self) -> U16 {
-		let raw = self.nextPacketId.FetchAdd(1)
+		let raw = self.nextPacketId.FetchAdd(1) & 0x7FFF_FFFF_FFFF_FFFF
 		(raw % 65_535 + 1) as U16
 	}
 
@@ -64,24 +64,44 @@ struct BrokerRuntime {
 	connsBySid: Mutex[Map[I64, ^ConnState]]
 	clientsById: Mutex[Map[String, ^ConnState]]
 	messagesPublished: atomic.I64
+	encodeErrors: atomic.I64
 	stopping: atomic.Bool
 	stopCh: Channel[Bool]
 	wg: sync.WaitGroup
 	memoryLimitReport: MemoryLimitReport
 }
 
-fun SendPacket(session: smart_socket.Session, pkt: mqtt.Packet, version: mqtt.ProtocolVersion) {
+/// Maximum allowed MQTT ClientId byte length (anti-DoS guard).
+const MAX_CLIENT_ID_BYTES: I64 = 256
+
+fun HasNulByte(s: String) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		if s.ByteAt(i) == 0u8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun SendPacket(rt: ^BrokerRuntime, session: smart_socket.Session, pkt: mqtt.Packet, version: mqtt.ProtocolVersion) {
 	match EncodeMqttPacket(pkt, version) {
 		.Ok(bytes) => {
 			var owned = bytes
 			_ = session.WriteOwned(var owned)
 		}
-		.Err(_) => {}
+		.Err(_) => {
+			_ = (*rt).encodeErrors.FetchAdd(1)
+			session.Close(true)
+		}
 	}
 }
 
-fun SendConnAckAndClose(session: smart_socket.Session, code: U8, version: mqtt.ProtocolVersion) {
+fun SendConnAckAndClose(rt: ^BrokerRuntime, session: smart_socket.Session, code: U8, version: mqtt.ProtocolVersion) {
 	SendPacket(
+		rt,
 		session,
 		.ConnAck(mqtt.ConnAckPacket{ sessionPresent: false; returnCode: code; properties: [] }),
 		version,
@@ -127,7 +147,7 @@ fun RoutePublish(
 				let subVer: mqtt.ProtocolVersion = if subIsV5 { .V5 } else { .V311 }
 				let subProps: List[mqtt.Property] = if subIsV5 { props } else { [] }
 				if effQos == 0u8 {
-					_ = SendPublishVectored(
+					match SendPublishVectored(
 						(*t.conn).session,
 						false,
 						.AtMostOnce,
@@ -137,10 +157,18 @@ fun RoutePublish(
 						subProps,
 						sharedPayload,
 						subVer,
-					)
+					) {
+						.Ok(_) => {}
+						.Err(e) => match e.kind {
+							.Protocol => {
+								_ = (*rt).encodeErrors.FetchAdd(1)
+							}
+							_ => {}
+						}
+					}
 				} else {
 					let pktId = (*t.conn).NextPacketId()
-					_ = SendPublishVectored(
+					match SendPublishVectored(
 						(*t.conn).session,
 						false,
 						.AtLeastOnce,
@@ -150,7 +178,15 @@ fun RoutePublish(
 						subProps,
 						sharedPayload,
 						subVer,
-					)
+					) {
+						.Ok(_) => {}
+						.Err(e) => match e.kind {
+							.Protocol => {
+								_ = (*rt).encodeErrors.FetchAdd(1)
+							}
+							_ => {}
+						}
+					}
 				}
 				ti += 1
 			}
@@ -174,9 +210,23 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 
 	var cid = c.clientId
 	var assignedId = false
+	if cid.Len() > MAX_CLIENT_ID_BYTES || HasNulByte(cid) {
+		SendConnAckAndClose(
+			rt,
+			session,
+			if isV5 {
+				CONNACK_V5_CLIENT_ID_INVALID
+			} else {
+				CONNACK_V311_ID_REJECTED
+			},
+			ver,
+		)
+		return
+	}
 	if cid.Len() == 0 {
 		if !c.cleanSession {
 			SendConnAckAndClose(
+				rt,
 				session,
 				if isV5 {
 					CONNACK_V5_CLIENT_ID_INVALID
@@ -193,10 +243,24 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 
 	match c.will {
 		.Some(w) => {
+			if w.payload.Len() > (*rt).opts.maxPacketBytes {
+				SendConnAckAndClose(
+					rt,
+					session,
+					if isV5 {
+						CONNACK_V5_NOT_AUTHORIZED
+					} else {
+						CONNACK_V311_NOT_AUTHORIZED
+					},
+					ver,
+				)
+				return
+			}
 			match ValidateTopicName(w.topic, (*rt).opts.maxTopicBytes, (*rt).opts.maxTopicLevels) {
 				.Ok(_) => {}
 				.Err(_) => {
 					SendConnAckAndClose(
+						rt,
 						session,
 						if isV5 {
 							CONNACK_V5_NOT_AUTHORIZED
@@ -217,6 +281,7 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 		.Some(hook) => {
 			if !hook(cid, c.username, c.password) {
 				SendConnAckAndClose(
+					rt,
 					session,
 					if isV5 {
 						CONNACK_V5_BAD_CREDENTIALS
@@ -231,6 +296,7 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 		.None => {
 			if !(*rt).opts.allowAnonymous {
 				SendConnAckAndClose(
+					rt,
 					session,
 					if isV5 {
 						CONNACK_V5_NOT_AUTHORIZED
@@ -287,6 +353,7 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 		caProps.Push(.Utf8String(mqtt.PROP_ASSIGNED_CLIENT_IDENTIFIER, cid))
 	}
 	SendPacket(
+		rt,
 		session,
 		.ConnAck(mqtt.ConnAckPacket{
 			sessionPresent: false
@@ -308,6 +375,14 @@ fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
 
 fun HandleSubscribe(rt: ^BrokerRuntime, conn: ^ConnState, sub: mqtt.SubscribePacket) {
 	let session = (*conn).session
+	if sub.packetId == 0u16 || sub.topics.Len() == 0 {
+		session.Close(true)
+		return
+	}
+	if sub.topics.Len() > (*rt).opts.maxSubscriptionsPerClient {
+		session.Close(true)
+		return
+	}
 	let sid = session.Id()
 	let ver = (*conn).Protocol()
 	let isV5 = ver.IsV5()
@@ -369,7 +444,12 @@ fun HandleSubscribe(rt: ^BrokerRuntime, conn: ^ConnState, sub: mqtt.SubscribePac
 		i += 1
 	}
 
-	SendPacket(session, .SubAck(mqtt.SubAckPacket{ packetId: sub.packetId; returnCodes: codes; properties: [] }), ver)
+	SendPacket(
+		rt,
+		session,
+		.SubAck(mqtt.SubAckPacket{ packetId: sub.packetId; returnCodes: codes; properties: [] }),
+		ver,
+	)
 
 	var fi: I64 = 0
 	for fi < grantedFilters.Len() {
@@ -409,6 +489,14 @@ fun HandleSubscribe(rt: ^BrokerRuntime, conn: ^ConnState, sub: mqtt.SubscribePac
 
 fun HandleUnsubscribe(rt: ^BrokerRuntime, conn: ^ConnState, unsub: mqtt.UnsubscribePacket) {
 	let session = (*conn).session
+	if unsub.packetId == 0u16 || unsub.topics.Len() == 0 {
+		session.Close(true)
+		return
+	}
+	if unsub.topics.Len() > (*rt).opts.maxSubscriptionsPerClient {
+		session.Close(true)
+		return
+	}
 	let sid = session.Id()
 	let ver = (*conn).Protocol()
 	let isV5 = ver.IsV5()
@@ -422,6 +510,7 @@ fun HandleUnsubscribe(rt: ^BrokerRuntime, conn: ^ConnState, unsub: mqtt.Unsubscr
 		i += 1
 	}
 	SendPacket(
+		rt,
 		session,
 		.UnsubAck(mqtt.UnsubAckPacket{ packetId: unsub.packetId; reasonCodes: codes; properties: [] }),
 		ver,
@@ -434,6 +523,15 @@ fun HandlePublish(rt: ^BrokerRuntime, conn: ^ConnState, pubPkt: mqtt.PublishPack
 	let ver = (*conn).Protocol()
 	let isV5 = ver.IsV5()
 
+	match pubPkt.qos {
+		.AtLeastOnce => {
+			if pubPkt.packetId == 0u16 {
+				session.Close(true)
+				return
+			}
+		}
+		.AtMostOnce => {}
+	}
 	match (*rt).rateLimiter {
 		.Some(rl) => {
 			if !rl.AllowMessage(sid) {
@@ -458,6 +556,7 @@ fun HandlePublish(rt: ^BrokerRuntime, conn: ^ConnState, pubPkt: mqtt.PublishPack
 					.AtLeastOnce => {
 						if isV5 {
 							SendPacket(
+								rt,
 								session,
 								.PubAck(mqtt.PubAckPacket{
 									packetId: pubPkt.packetId
@@ -480,6 +579,7 @@ fun HandlePublish(rt: ^BrokerRuntime, conn: ^ConnState, pubPkt: mqtt.PublishPack
 	match pubPkt.qos {
 		.AtLeastOnce => {
 			SendPacket(
+				rt,
 				session,
 				.PubAck(mqtt.PubAckPacket{ packetId: pubPkt.packetId; reasonCode: 0x00u8; properties: [] }),
 				ver,

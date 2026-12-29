@@ -110,7 +110,7 @@ pub fun TestMemoryLimitParsingAndCliValidation(t: ^testing.Test) {
 		t.Equal(CurrentMemoryLimitBytes(), 256 * 1024 * 1024)
 	}
 
-	let cliOk = t.AssertOk(ParseCliArgs(["smart-mqtt", "--listen", "127.0.0.1:0", "--memory-limit=512MiB"]))
+	let cliOk = t.AssertOk(ParseCliArgs(["smart-mqtt", "--listen", "127.0.0.1:0", "--allow-anonymous", "--memory-limit=512MiB"]))
 	t.Equal(cliOk.memoryLimit, "512MiB")
-	t.Assert(ParseCliArgs(["smart-mqtt", "--memory-limit", "99ZB"]).IsErr())
+	t.Assert(ParseCliArgs(["smart-mqtt", "--allow-anonymous", "--memory-limit", "99ZB"]).IsErr())
 }

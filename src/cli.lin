@@ -2,11 +2,11 @@
 
 /// Parsed command-line configuration for the `smart-mqtt` server binary.
 pub struct CliConfig {
-	pub listenAddr: String = "0.0.0.0:1883"
+	pub listenAddr: String = "127.0.0.1:1883"
 	pub tlsListenAddr: String = ""
 	pub certPath: String = ""
 	pub keyPath: String = ""
-	pub allowAnonymous: Bool = true
+	pub allowAnonymous: Bool = false
 	pub users: Map[String, String]
 	pub maxClients: I64 = 10_000
 	pub maxPacketBytes: I64 = 1_048_576
@@ -14,6 +14,8 @@ pub struct CliConfig {
 	pub showHelp: Bool = false
 	pub showVersion: Bool = false
 }
+
+const MAX_I64_VALUE: I64 = 9_223_372_036_854_775_807
 
 fun ParsePositiveInt(s: String, flagName: String) -> I64 ! String {
 	if s.Len() == 0 {
@@ -26,7 +28,11 @@ fun ParsePositiveInt(s: String, flagName: String) -> I64 ! String {
 		if b < b'0' || b > b'9' {
 			return .Err("invalid integer for " + flagName + ": " + s)
 		}
-		val = val * 10 + (b - b'0') as I64
+		let digit = (b - b'0') as I64
+		if val > (MAX_I64_VALUE - digit) / 10 {
+			return .Err("integer overflow for " + flagName + ": " + s)
+		}
+		val = val * 10 + digit
 		i += 1
 	}
 	if val <= 0 {
@@ -191,6 +197,13 @@ pub fun ParseCliArgs(args: List[String]) -> CliConfig ! String {
 		}
 	} else if cfg.certPath.Len() > 0 || cfg.keyPath.Len() > 0 {
 		return .Err("--cert and --key require --tls-listen")
+	}
+	// Fail-closed security check: require explicit --allow-anonymous or at least one --user.
+	if !cfg.allowAnonymous && cfg.users.Len() == 0 {
+		return .Err("authentication required: configure at least one --user <user:pass> or pass --allow-anonymous explicitly")
+	}
+	if cfg.maxPacketBytes > MQTT_MAX_VAR_INT {
+		return .Err("--max-packet-bytes must be <= 268435455")
 	}
 	if cfg.memoryLimit.Len() > 0 {
 		match ParseMemoryLimitBytes(cfg.memoryLimit) {

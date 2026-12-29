@@ -656,3 +656,97 @@ fun TestMaxClientsRejected(t: ^testing.Test) {
 
 	_ = t.AssertErr(ConnectClient(port, "mc-3", .V311, 500))
 }
+
+// Security/DoS & concurrency race test: oversized ClientId rejection, subscription cap enforcement,
+// and multi-client concurrent subscribe/publish/unsubscribe verifying clean trie pruning under --race.
+@Test
+fun TestSecurityDosBoundsAndConcurrentSubPubRace(t: ^testing.Test) {
+	var broker = t.AssertOk(StartTestBroker(BrokerOptions{
+		listenAddr: "127.0.0.1:0"
+		maxClients: 32
+		maxSubscriptionsPerClient: 3
+		maxTopicLevels: 8
+	}))
+	defer {
+		broker.Stop()
+	}
+	let port = broker.BoundPort()
+
+	// 1. Oversized ClientId (> 256B) MUST be rejected with CONNACK error.
+	var hugeId = "x"
+	var hi: I64 = 0
+	for hi < 9 {
+		hugeId = hugeId + hugeId
+		hi += 1
+	}
+	t.Assert(hugeId.Len() == 512)
+	match ConnectClient(port, hugeId, .V311, 1_000) {
+		.Err(e) => t.Equal(e.code, 0x02u8)
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("oversized ClientId must be rejected")
+		}
+	}
+
+	// 2. Per-client subscription limit (maxSubscriptionsPerClient = 3) rejects the 4th filter.
+	var limCli = t.AssertOk(ConnectClient(port, "sub-cap-cli", .V311, 1_000))
+	t.Equal(t.AssertOk(limCli.Subscribe("cap/t1", .AtMostOnce)), 0u8)
+	t.Equal(t.AssertOk(limCli.Subscribe("cap/t2", .AtMostOnce)), 0u8)
+	t.Equal(t.AssertOk(limCli.Subscribe("cap/t3", .AtMostOnce)), 0u8)
+	t.Equal(t.AssertOk(limCli.Subscribe("cap/t4", .AtMostOnce)), 0x80u8)
+	// Exceeding maxTopicLevels (8) in subscribe filter MUST be rejected (0x80).
+	t.Equal(t.AssertOk(limCli.Subscribe("a/b/c/d/e/f/g/h/i", .AtMostOnce)), 0x80u8)
+	_ = t.AssertOk(limCli.Disconnect())
+
+	// 3. Concurrent 8-worker subscribe + publish + unsubscribe stress under --race.
+	let okCount = box atomic.I64.New(0)
+	let wg = sync.WaitGroup.New()
+	var w: I64 = 0
+	for w < 8 {
+		let id = w
+		wg.Add(1)
+		_ = spawn {
+			match ConnectClient(port, "race-w-" + id.ToString(), .V311, 3_000) {
+				.Ok(c) => {
+					var cli = c
+					let topic = "race/w" + id.ToString() + "/msg"
+					match cli.Subscribe("race/w" + id.ToString() + "/+", .AtLeastOnce) {
+						.Ok(rc) => {
+							if rc == 1u8 {
+								match cli.PublishString(topic, "ok-" + id.ToString(), .AtLeastOnce, false) {
+									.Ok(_) => {
+										match cli.NextMessage() {
+											.Ok(m) => {
+												if m.PayloadString() == "ok-" + id.ToString() {
+													_ = (*okCount).FetchAdd(1)
+												}
+											}
+											.Err(_) => {}
+										}
+									}
+									.Err(_) => {}
+								}
+							}
+						}
+						.Err(_) => {}
+					}
+					_ = cli.Disconnect()
+				}
+				.Err(_) => {}
+			}
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+	t.Equal((*okCount).Load(), 8)
+
+	// Wait briefly for disconnect cleanup and verify zero leaked trie nodes.
+	var waitMs: I64 = 0
+	for broker.ActiveTrieNodes() > 0 && waitMs < 1_000 {
+		time.SleepMillis(10)
+		waitMs += 10
+	}
+	t.Equal(broker.ActiveTrieNodes(), 0)
+}

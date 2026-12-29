@@ -139,8 +139,8 @@ def BrokerOptions {
 		if self.maxClients <= 0 {
 			return .Err(BrokerError.InvalidConfig("maxClients must be > 0"))
 		}
-		if self.maxPacketBytes <= 0 {
-			return .Err(BrokerError.InvalidConfig("maxPacketBytes must be > 0"))
+		if self.maxPacketBytes <= 0 || self.maxPacketBytes > MQTT_MAX_VAR_INT {
+			return .Err(BrokerError.InvalidConfig("maxPacketBytes must be in 1..268435455"))
 		}
 		if self.maxTopicBytes <= 0 {
 			return .Err(BrokerError.InvalidConfig("maxTopicBytes must be > 0"))
@@ -160,8 +160,8 @@ def BrokerOptions {
 		if self.connectTimeoutMs < 0 {
 			return .Err(BrokerError.InvalidConfig("connectTimeoutMs must be >= 0"))
 		}
-		if self.defaultKeepAliveSec < 0 {
-			return .Err(BrokerError.InvalidConfig("defaultKeepAliveSec must be >= 0"))
+		if self.defaultKeepAliveSec < 0 || self.defaultKeepAliveSec > 65_535 {
+			return .Err(BrokerError.InvalidConfig("defaultKeepAliveSec must be in 0..65535"))
 		}
 		if self.maxPublishPerSec < 0 {
 			return .Err(BrokerError.InvalidConfig("maxPublishPerSec must be >= 0"))

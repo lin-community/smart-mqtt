@@ -29,6 +29,9 @@ fun PeekRemainingLength(buf: smart_socket.ReadBuffer) -> PeekVarInt {
 			return .Err(smart_socket.SocketError.New(.Protocol, "non-minimal MQTT variable byte integer"))
 		}
 		value += (b & 0x7F) * multiplier
+		if value < 0 || value > MQTT_MAX_VAR_INT {
+			return .Err(smart_socket.SocketError.New(.Protocol, "MQTT variable byte integer overflow"))
+		}
 		if (b & 0x80) == 0 {
 			return .Ok(value, count)
 		}
@@ -45,10 +48,12 @@ fun PeekRemainingLength(buf: smart_socket.ReadBuffer) -> PeekVarInt {
 /// Rejects packets whose declared Remaining Length exceeds `maxPacketBytes` before
 /// allocating any frame buffer.
 pub fun MqttProtocol(version: mqtt.ProtocolVersion, maxPacketBytes: I64) -> smart_socket.Protocol[mqtt.Packet] {
-	let limit = if maxPacketBytes > 0 {
-		maxPacketBytes
-	} else {
+	let limit = if maxPacketBytes <= 0 {
 		1_048_576
+	} else if maxPacketBytes > MQTT_MAX_VAR_INT {
+		MQTT_MAX_VAR_INT
+	} else {
+		maxPacketBytes
 	}
 
 	smart_socket.Protocol[mqtt.Packet]{
@@ -62,16 +67,17 @@ pub fun MqttProtocol(version: mqtt.ProtocolVersion, maxPacketBytes: I64) -> smar
 				.Ok(val, cnt) => .(val, cnt)
 				.Err(e) => return .Err(e)
 			}
-			if remainingLen > limit {
+			if remainingLen < 0 || remainingLen > limit {
 				return .Err(smart_socket.SocketError.New(
 					.LimitExceeded,
 					"MQTT packet remaining length ${remainingLen} exceeds maxPacketBytes ${limit}",
 				))
 			}
-			let totalLen = 1 + varIntBytes + remainingLen
-			if totalLen > buf.MaxBytes() {
-				return .Err(smart_socket.SocketError.New(.LimitExceeded, "MQTT packet size ${totalLen} exceeds read buffer budget"))
+			let headerLen = 1 + varIntBytes
+			if remainingLen > buf.MaxBytes() - headerLen {
+				return .Err(smart_socket.SocketError.New(.LimitExceeded, "MQTT packet size exceeds read buffer budget"))
 			}
+			let totalLen = headerLen + remainingLen
 			if buf.ReadableLen() < totalLen {
 				return .Ok(.None)
 			}
@@ -177,10 +183,10 @@ pub fun EncodeMqttPublishHeader(
 			return .Err(BrokerError.Protocol("PUBLISH topic length out of range"))
 		}
 		let varHeaderLen = 2 + topicLen + (if qosVal > 0 { 2 } else { 0 }) + (if version.IsV5() { 1 } else { 0 })
-		let remLen = varHeaderLen + payloadLen
-		if remLen > MQTT_MAX_VAR_INT {
+		if payloadLen > MQTT_MAX_VAR_INT - varHeaderLen {
 			return .Err(BrokerError.Protocol("MQTT PUBLISH remaining length exceeds 268435455"))
 		}
+		let remLen = varHeaderLen + payloadLen
 		var flags = qosVal << 1
 		if dup {
 			flags = flags | 0x08
@@ -229,10 +235,10 @@ pub fun EncodeMqttPublishHeader(
 	}
 	let varHeaderStart = 1 + oldVarIntBytes
 	let varHeaderLen = hdrOnly.Len() - varHeaderStart
-	let remLen = varHeaderLen + payloadLen
-	if remLen > MQTT_MAX_VAR_INT {
+	if varHeaderLen < 0 || varHeaderLen > MQTT_MAX_VAR_INT || payloadLen > MQTT_MAX_VAR_INT - varHeaderLen {
 		return .Err(BrokerError.Protocol("MQTT 5.0 PUBLISH remaining length exceeds 268435455"))
 	}
+	let remLen = varHeaderLen + payloadLen
 	let head = List[U8].WithCapacity(1 + MqttVarIntLen(remLen) + varHeaderLen)
 	head.Push(hdrOnly[0])
 	try WriteMqttVarInt(head, remLen)

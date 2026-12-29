@@ -169,6 +169,7 @@ def Broker {
 			connsBySid: Mutex[Map[I64, ^ConnState]].New(Map[I64, ^ConnState].New())
 			clientsById: Mutex[Map[String, ^ConnState]].New(Map[String, ^ConnState].New())
 			messagesPublished: atomic.I64.New(0)
+			encodeErrors: atomic.I64.New(0)
 			stopping: atomic.Bool.New(false)
 			stopCh: Channel[Bool].New(1)
 			wg: sync.WaitGroup.New()
@@ -214,7 +215,7 @@ def Broker {
 							}
 							.Subscribe(s) => HandleSubscribe(rt, conn, s)
 							.Unsubscribe(u) => HandleUnsubscribe(rt, conn, u)
-							.PingReq => SendPacket(session, .PingResp, (*conn).Protocol())
+							.PingReq => SendPacket(rt, session, .PingResp, (*conn).Protocol())
 							.Disconnect(_) => {
 								(*conn).suppressWill.Store(true)
 								session.Close(true)

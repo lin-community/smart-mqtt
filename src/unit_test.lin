@@ -248,4 +248,64 @@ fun TestBrokerOptionsValidate(t: ^testing.Test) {
 	_ = t.AssertErr(BrokerOptions{ maxSubscriptionsPerClient: 0 }.Validate())
 	_ = t.AssertErr(BrokerOptions{ maxRetainedMessages: -1 }.Validate())
 	_ = t.AssertErr(BrokerOptions{ maxRetainPayloadBytes: -1 }.Validate())
+	_ = t.AssertErr(BrokerOptions{ maxPacketBytes: 268_435_456 }.Validate())
+	_ = t.AssertErr(BrokerOptions{ defaultKeepAliveSec: 65_536 }.Validate())
+}
+
+@Test
+fun TestCliSecureDefaultsAndIntegerOverflowGuards(t: ^testing.Test) {
+	// Struct defaults are loopback + deny anonymous.
+	let defCfg = CliConfig{ users: Map[String, String].New() }
+	t.Equal(defCfg.listenAddr, "127.0.0.1:1883")
+	t.Assert(!defCfg.allowAnonymous)
+
+	// Bare invocation without --user or --allow-anonymous MUST fail closed.
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt"]))
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--allow-anonymous=false"]))
+
+	// Explicit --allow-anonymous succeeds on loopback 127.0.0.1:1883.
+	let anonOk = t.AssertOk(ParseCliArgs(["smart-mqtt", "--allow-anonymous"]))
+	t.Equal(anonOk.listenAddr, "127.0.0.1:1883")
+	t.Assert(anonOk.allowAnonymous)
+
+	// Explicit --user succeeds on loopback with allowAnonymous=false.
+	let authOk = t.AssertOk(ParseCliArgs(["smart-mqtt", "--user", "ops:s3cr3t"]))
+	t.Equal(authOk.listenAddr, "127.0.0.1:1883")
+	t.Assert(!authOk.allowAnonymous)
+	t.Equal(t.AssertSome(authOk.users.Get("ops")), "s3cr3t")
+
+	// --help and --version still work without auth flags.
+	t.Assert(t.AssertOk(ParseCliArgs(["smart-mqtt", "--help"])).showHelp)
+	t.Assert(t.AssertOk(ParseCliArgs(["smart-mqtt", "--version"])).showVersion)
+
+	// Integer overflow in ParsePositiveInt MUST fail closed (no wraparound).
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--allow-anonymous", "--max-clients", "99999999999999999999"]))
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--allow-anonymous", "--max-clients", "9223372036854775808"]))
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--allow-anonymous", "--max-packet-bytes", "99999999999999999999"]))
+	// Exceeding MQTT 4-byte VarInt max (268435455) MUST fail closed.
+	_ = t.AssertErr(ParseCliArgs(["smart-mqtt", "--allow-anonymous", "--max-packet-bytes", "268435456"]))
+
+	// Remaining-length / payloadLen I64.MAX overflow in EncodeMqttPublishHeader MUST fail closed.
+	t.Assert(EncodeMqttPublishHeader(false, .AtMostOnce, false, "a/b", 0u16, [], 9_223_372_036_854_775_807, .V311).IsErr())
+	t.Assert(EncodeMqttPublishHeader(
+		false,
+		.AtLeastOnce,
+		false,
+		"a/b",
+		1u16,
+		[mqtt.Property.User("k", "v")],
+		9_223_372_036_854_775_807,
+		.V5,
+	).IsErr())
+
+	// 5-byte VarInt continuation overflow MUST fail with .Protocol.
+	let proto = MqttProtocol(.V311, 1024)
+	let dec = proto.decode
+	let rb = box smart_socket.ReadBuffer.New(64, 1024)
+	let over5: Array[U8, 6] = [0x30u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+	_ = t.AssertOk((*rb).Append(over5.AsSlice()))
+	match dec(var *rb) {
+		.Err(e) => t.Equal(e.kind, .Protocol)
+		_ => t.Fail("expected Protocol error for 5-byte VarInt")
+	}
 }
