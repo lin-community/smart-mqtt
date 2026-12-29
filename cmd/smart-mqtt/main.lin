@@ -8,7 +8,7 @@ import std.os
 import std.tls
 
 fun Usage() -> String {
-	"smart-mqtt 0.1.1 - Pure-Lin lightweight MQTT 3.1.1 / 5.0 broker\n" +
+	"smart-mqtt 0.1.2 - Pure-Lin lightweight MQTT 3.1.1 / 5.0 broker\n" +
 		"usage: smart-mqtt [options]\n" +
 		"  --listen <addr>             TCP listen address (default: 0.0.0.0:1883)\n" +
 		"  --tls-listen <addr>         Optional TLS 1.3 listen address (e.g. :8883)\n" +
@@ -18,6 +18,7 @@ fun Usage() -> String {
 		"  --user <user:pass>          Add static user credential (repeatable; forces auth)\n" +
 		"  --max-clients <n>           Maximum concurrent clients (default: 10000)\n" +
 		"  --max-packet-bytes <n>      Maximum MQTT packet remaining length (default: 1048576)\n" +
+		"  --memory-limit <size>       GC soft memory limit (e.g. 512MiB, 1GiB; falls back to LIN_MEMLIMIT)\n" +
 		"  --version, -v               Print version and exit\n" +
 		"  --help, -h                  Print this help message\n"
 }
@@ -50,8 +51,16 @@ pub fun Main() {
 		return
 	}
 	if cfg.showVersion {
-		os.WriteStdout("smart-mqtt 0.1.1\n")
+		os.WriteStdout("smart-mqtt 0.1.2\n")
 		return
+	}
+
+	let memRep = match smart_mqtt.ApplyMemoryLimit(cfg.memoryLimit) {
+		.Ok(r) => r
+		.Err(e) => {
+			os.WriteStderr("error: " + e.ToString() + "\n")
+			os.Exit(2)
+		}
 	}
 
 	let plainOpts = smart_mqtt.BrokerOptions{
@@ -63,6 +72,12 @@ pub fun Main() {
 	var plainBroker = smart_mqtt.Broker.New(plainOpts)
 	if cfg.users.Len() > 0 {
 		plainBroker = plainBroker.WithAuth(smart_mqtt.StaticUsersAuth(cfg.users))
+	}
+
+	let memSuffix = if memRep.applied {
+		", mem-limit=" + memRep.limitBytes.ToString() + "B(" + memRep.source + ")"
+	} else {
+		""
 	}
 
 	let hasTls = cfg.tlsListenAddr.Len() > 0
@@ -92,20 +107,32 @@ pub fun Main() {
 				os.Exit(1)
 			}
 		}
-		os.WriteStdout("smart-mqtt listening on tls://" + cfg.tlsListenAddr + " (port " + tlsBroker.BoundPort().ToString() + ")\n")
-		os.WriteStdout("smart-mqtt listening on tcp://" + cfg.listenAddr + " (max-clients=" +
-			cfg.maxClients.ToString() + ", max-packet-bytes=" + cfg.maxPacketBytes.ToString() +
-			", allow-anonymous=" + cfg.allowAnonymous.ToString() + ", users=" +
-			cfg.users.Len().ToString() + ")\n")
-		os.FlushStdout()
-		match plainBroker.Serve() {
+		match plainBroker.Start() {
 			.Ok(_) => {}
 			.Err(e) => {
 				tlsBroker.Stop()
-				os.WriteStderr("error: TCP broker failed: " + e.ToString() + "\n")
+				os.WriteStderr("error: TCP broker failed to start: " + e.ToString() + "\n")
 				os.Exit(1)
 			}
 		}
+		let plainHandle = plainBroker
+		let tlsHandle = tlsBroker
+		let sigGuard = smart_mqtt.InstallSignalShutdown((sigName: String) => {
+			os.WriteStdout("smart-mqtt received " + sigName + ", shutting down gracefully...\n")
+			os.FlushStdout()
+			plainHandle.Shutdown()
+			tlsHandle.Shutdown()
+		})
+		defer sigGuard.Close()
+		os.WriteStdout("smart-mqtt listening on tls://" + cfg.tlsListenAddr + " (port " + tlsBroker.BoundPort().ToString() + ")\n")
+		os.WriteStdout("smart-mqtt listening on tcp://" + cfg.listenAddr + " (port " +
+			plainBroker.BoundPort().ToString() + ", max-clients=" + cfg.maxClients.ToString() +
+			", max-packet-bytes=" + cfg.maxPacketBytes.ToString() + ", allow-anonymous=" +
+			cfg.allowAnonymous.ToString() + ", users=" + cfg.users.Len().ToString() + memSuffix +
+			")\n")
+		os.FlushStdout()
+		// Wait until Shutdown() completes on signal.
+		plainBroker.Wait()
 		tlsBroker.Stop()
 		return
 	}
@@ -113,10 +140,15 @@ pub fun Main() {
 	os.WriteStdout("smart-mqtt listening on tcp://" + cfg.listenAddr + " (max-clients=" +
 		cfg.maxClients.ToString() + ", max-packet-bytes=" + cfg.maxPacketBytes.ToString() +
 		", allow-anonymous=" + cfg.allowAnonymous.ToString() + ", users=" +
-		cfg.users.Len().ToString() + ")\n")
+		cfg.users.Len().ToString() + memSuffix + ")\n")
 	os.FlushStdout()
-	match plainBroker.Serve() {
-		.Ok(_) => {}
+	match plainBroker.ServeWithShutdownSignal() {
+		.Ok(sigName) => {
+			if sigName == "SIGINT" || sigName == "SIGTERM" {
+				os.WriteStdout("smart-mqtt stopped cleanly on " + sigName + "\n")
+				os.FlushStdout()
+			}
+		}
 		.Err(e) => {
 			os.WriteStderr("error: broker failed: " + e.ToString() + "\n")
 			os.Exit(1)

@@ -1,0 +1,16 @@
+//! Safe no-op GC soft memory limit fallback for WASI and non-GC/single-thread targets.
+
+@file:When(!BuildTarget.HAS_GC || !BuildTarget.HAS_THREADS)
+
+fun PlatformSupportsMemoryLimit() -> Bool {
+	false
+}
+
+fun PlatformSetMemoryLimit(limitBytes: I64) -> I64 {
+	_ = limitBytes
+	MEMORY_LIMIT_UNLIMITED
+}
+
+fun PlatformCurrentMemoryLimit() -> I64 {
+	MEMORY_LIMIT_UNLIMITED
+}

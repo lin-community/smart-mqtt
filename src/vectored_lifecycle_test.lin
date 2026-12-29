@@ -1,0 +1,116 @@
+//! Tests for `smart-mqtt 0.1.2` zero-copy vectored shared fan-out (`WriteVectoredHeadShared`),
+//! container GC soft memory limit (`SetMemoryLimit` / `LIN_MEMLIMIT`), and native OS `SIGINT`/`SIGTERM`
+//! graceful broker shutdown.
+
+@file:When(BuildTarget.IS_TEST)
+
+import mqtt
+import std.testing
+
+@Test
+pub fun TestEncodeMqttPublishHeaderMatchesFullEncode(t: ^testing.Test) {
+	// 1. MQTT 3.1.1 QoS 0 empty payload
+	let emptyPayload: List[U8] = []
+	let h0 = t.AssertOk(EncodeMqttPublishHeader(false, .AtMostOnce, false, "sensors/temp", 0u16, [], 0, .V311))
+	let f0 = t.AssertOk(EncodeMqttPacket(
+		.Publish(mqtt.PublishPacket{
+			dup: false
+			qos: .AtMostOnce
+			retain: false
+			topic: "sensors/temp"
+			packetId: 0u16
+			payload: emptyPayload
+			properties: []
+		}),
+		.V311,
+	))
+	t.Equal(h0.Len(), f0.Len())
+	var i: I64 = 0
+	for i < h0.Len() {
+		t.Equal(h0[i], f0[i])
+		i += 1
+	}
+
+	// 2. MQTT 3.1.1 QoS 1 with DUP+RETAIN and 20KiB payload (multi-byte Remaining Length varint)
+	let bigPayload = List[U8].WithCapacity(20_480)
+	var pi: I64 = 0
+	for pi < 20_480 {
+		bigPayload.Push((pi * 31 + 7 & 0xFF) as U8)
+		pi += 1
+	}
+	let h1 = t.AssertOk(EncodeMqttPublishHeader(true, .AtLeastOnce, true, "factory/line1/telemetry", 4242u16, [], bigPayload.Len(), .V311))
+	let f1 = t.AssertOk(EncodeMqttPacket(
+		.Publish(mqtt.PublishPacket{
+			dup: true
+			qos: .AtLeastOnce
+			retain: true
+			topic: "factory/line1/telemetry"
+			packetId: 4242u16
+			payload: bigPayload
+			properties: []
+		}),
+		.V311,
+	))
+	t.Equal(h1.Len() + bigPayload.Len(), f1.Len())
+	var j: I64 = 0
+	for j < h1.Len() {
+		t.Equal(h1[j], f1[j])
+		j += 1
+	}
+
+	// 3. MQTT 5.0 QoS 1 with user properties + content-type
+	let v5Props: List[mqtt.Property] = [
+		.Utf8String(mqtt.PROP_CONTENT_TYPE, "application/octet-stream"),
+		mqtt.Property.User("trace-id", "abc123"),
+	]
+	let h5 = t.AssertOk(EncodeMqttPublishHeader(false, .AtLeastOnce, false, "v5/events", 77u16, v5Props, bigPayload.Len(), .V5))
+	let f5 = t.AssertOk(EncodeMqttPacket(
+		.Publish(mqtt.PublishPacket{
+			dup: false
+			qos: .AtLeastOnce
+			retain: false
+			topic: "v5/events"
+			packetId: 77u16
+			payload: bigPayload
+			properties: v5Props
+		}),
+		.V5,
+	))
+	t.Equal(h5.Len() + bigPayload.Len(), f5.Len())
+	var k: I64 = 0
+	for k < h5.Len() {
+		t.Equal(h5[k], f5[k])
+		k += 1
+	}
+
+	// 4. Reject illegal QoS 0 + DUP or QoS 1 + packetId 0
+	t.Assert(EncodeMqttPublishHeader(true, .AtMostOnce, false, "a/b", 0u16, [], 4, .V311).IsErr())
+	t.Assert(EncodeMqttPublishHeader(false, .AtLeastOnce, false, "a/b", 0u16, [], 4, .V311).IsErr())
+}
+
+@Test
+pub fun TestMemoryLimitParsingAndCliValidation(t: ^testing.Test) {
+	let orig = CurrentMemoryLimitBytes()
+	defer {
+		_ = ApplyMemoryLimitBytes(orig)
+	}
+
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("512MiB")), 512 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("1GiB")), 1024 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("65536")), 65_536)
+	t.Equal(t.AssertOk(ParseMemoryLimitBytes("off")), MEMORY_LIMIT_UNLIMITED)
+	t.Assert(ParseMemoryLimitBytes("bogus").IsErr())
+	t.Assert(ParseMemoryLimitBytes("-10MiB").IsErr())
+
+	let rep = t.AssertOk(ApplyMemoryLimit("256MiB"))
+	t.Equal(rep.limitBytes, 256 * 1024 * 1024)
+	if SupportsMemoryLimit() {
+		t.Assert(rep.applied)
+		t.Equal(rep.source, "config")
+		t.Equal(CurrentMemoryLimitBytes(), 256 * 1024 * 1024)
+	}
+
+	let cliOk = t.AssertOk(ParseCliArgs(["smart-mqtt", "--listen", "127.0.0.1:0", "--memory-limit=512MiB"]))
+	t.Equal(cliOk.memoryLimit, "512MiB")
+	t.Assert(ParseCliArgs(["smart-mqtt", "--memory-limit", "99ZB"]).IsErr())
+}

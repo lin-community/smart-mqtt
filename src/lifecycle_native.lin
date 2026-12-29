@@ -1,0 +1,79 @@
+//! Native OS `SIGINT`/`SIGTERM` graceful shutdown watcher (`std.os.ShutdownSignal`).
+
+@file:When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+
+import core.atomic
+import std.os
+
+fun PlatformSupportsOsSignals() -> Bool {
+	true
+}
+
+/// Guard managing a background OS signal watcher goroutine (`SIGINT` / `SIGTERM`).
+pub struct SignalShutdownGuard {
+	active: Bool
+	doneCh: Channel[Bool]
+	exitedCh: Channel[Bool]
+	closed: ^atomic.Bool
+}
+
+def SignalShutdownGuard {
+	/// Returns `true` when an OS signal listener is actively watching for termination signals.
+	pub fun IsActive(self) -> Bool {
+		self.active
+	}
+
+	/// Stops the background signal watcher and restores default OS signal handling (idempotent).
+	pub fun Close(self) {
+		if !self.active {
+			return
+		}
+		if (*self.closed).CompareExchange(false, true) {
+			_ = self.doneCh.TrySend(true)
+			_ = <-self.exitedCh
+		}
+	}
+}
+
+/// Starts a graceful-shutdown watcher over an explicit `os.SignalSubscription`.
+pub fun StartSignalShutdownLoop(sub0: os.SignalSubscription, onShutdown: (String) -> Unit) -> SignalShutdownGuard {
+	let doneCh = Channel[Bool].New(1)
+	let exitedCh = Channel[Bool].New(1)
+	let closed = box atomic.Bool.New(false)
+	_ = spawn {
+		var sub = sub0
+		select {
+			let sigOpt = <-sub.ch {
+				sub.Close()
+				if let .Some(sig) = sigOpt {
+					onShutdown(sig.ToString())
+				}
+			}
+			<-doneCh {
+				sub.Close()
+			}
+		}
+		_ = exitedCh.TrySend(true)
+	}
+	SignalShutdownGuard{
+		active: true
+		doneCh: doneCh
+		exitedCh: exitedCh
+		closed: closed
+	}
+}
+
+/// Installs a pure-Lin `SIGINT`/`SIGTERM` signal listener invoking `onShutdown(signalName)` once.
+///
+/// Falls back safely to an inactive guard if the runtime does not support OS signal delivery.
+pub fun InstallSignalShutdown(onShutdown: (String) -> Unit) -> SignalShutdownGuard {
+	match os.ShutdownSignal() {
+		.Ok(sub) => StartSignalShutdownLoop(sub, onShutdown)
+		.Err(_) => SignalShutdownGuard{
+			active: false
+			doneCh: Channel[Bool].New(1)
+			exitedCh: Channel[Bool].New(1)
+			closed: box atomic.Bool.New(true)
+		}
+	}
+}

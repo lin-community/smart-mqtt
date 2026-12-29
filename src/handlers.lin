@@ -67,6 +67,7 @@ struct BrokerRuntime {
 	stopping: atomic.Bool
 	stopCh: Channel[Bool]
 	wg: sync.WaitGroup
+	memoryLimitReport: MemoryLimitReport
 }
 
 fun SendPacket(session: smart_socket.Session, pkt: mqtt.Packet, version: mqtt.ProtocolVersion) {
@@ -86,54 +87,6 @@ fun SendConnAckAndClose(session: smart_socket.Session, code: U8, version: mqtt.P
 		version,
 	)
 	session.Close(false)
-}
-
-fun BuildQos0Shared(
-	topic: String,
-	payload: List[U8],
-	props: List[mqtt.Property],
-	version: mqtt.ProtocolVersion,
-) -> ?smart_socket.SharedBytes {
-	let pkt = mqtt.Packet.Publish(mqtt.PublishPacket{
-		dup: false
-		qos: .AtMostOnce
-		retain: false
-		topic: topic
-		packetId: 0u16
-		payload: payload
-		properties: if version.IsV5() { props } else { [] }
-	})
-	match EncodeMqttPacket(pkt, version) {
-		.Ok(bytes) => {
-			var owned = bytes
-			.Some(smart_socket.SharedBytes.FromOwned(var owned))
-		}
-		.Err(_) => .None
-	}
-}
-
-fun SendSharedLazy(
-	session: smart_socket.Session,
-	var slot: ?smart_socket.SharedBytes,
-	topic: String,
-	payload: List[U8],
-	props: List[mqtt.Property],
-	version: mqtt.ProtocolVersion,
-) {
-	match slot {
-		.Some(sh) => {
-			_ = session.WriteShared(sh)
-		}
-		.None => {
-			slot = BuildQos0Shared(topic, payload, props, version)
-			match slot {
-				.Some(sh) => {
-					_ = session.WriteShared(sh)
-				}
-				.None => {}
-			}
-		}
-	}
 }
 
 fun RoutePublish(
@@ -161,34 +114,46 @@ fun RoutePublish(
 			}
 			out
 		}
-		let pubQosU8 = pubQos.ToU8()
-		var v311Shared: ?smart_socket.SharedBytes = .None
-		var v5Shared: ?smart_socket.SharedBytes = .None
-		var ti: I64 = 0
-		for ti < targets.Len() {
-			let t = targets[ti]
-			let effQos = if pubQosU8 < t.qos { pubQosU8 } else { t.qos }
-			let subIsV5 = (*t.conn).isV5.Load()
-			if effQos == 0u8 {
-				if subIsV5 {
-					SendSharedLazy((*t.conn).session, var v5Shared, topic, payload, props, .V5)
+		if targets.Len() > 0 {
+			// Share ONE immutable payload buffer across all N subscribers using smart-socket 0.2.3
+			// `Session.WriteVectoredHeadShared(var head, sharedPayload)` — ZERO per-subscriber payload copy!
+			let sharedPayload = smart_socket.SharedBytes.FromSlice(payload.AsSlice())
+			let pubQosU8 = pubQos.ToU8()
+			var ti: I64 = 0
+			for ti < targets.Len() {
+				let t = targets[ti]
+				let effQos = if pubQosU8 < t.qos { pubQosU8 } else { t.qos }
+				let subIsV5 = (*t.conn).isV5.Load()
+				let subVer: mqtt.ProtocolVersion = if subIsV5 { .V5 } else { .V311 }
+				let subProps: List[mqtt.Property] = if subIsV5 { props } else { [] }
+				if effQos == 0u8 {
+					_ = SendPublishVectored(
+						(*t.conn).session,
+						false,
+						.AtMostOnce,
+						false,
+						topic,
+						0u16,
+						subProps,
+						sharedPayload,
+						subVer,
+					)
 				} else {
-					SendSharedLazy((*t.conn).session, var v311Shared, topic, payload, props, .V311)
+					let pktId = (*t.conn).NextPacketId()
+					_ = SendPublishVectored(
+						(*t.conn).session,
+						false,
+						.AtLeastOnce,
+						false,
+						topic,
+						pktId,
+						subProps,
+						sharedPayload,
+						subVer,
+					)
 				}
-			} else {
-				let pktId = (*t.conn).NextPacketId()
-				let pkt = mqtt.Packet.Publish(mqtt.PublishPacket{
-					dup: false
-					qos: .AtLeastOnce
-					retain: false
-					topic: topic
-					packetId: pktId
-					payload: payload
-					properties: if subIsV5 { props } else { [] }
-				})
-				SendPacket((*t.conn).session, pkt, if subIsV5 { .V5 } else { .V311 })
+				ti += 1
 			}
-			ti += 1
 		}
 	}
 	_ = (*rt).messagesPublished.FetchAdd(1)
@@ -420,21 +385,20 @@ fun HandleSubscribe(rt: ^BrokerRuntime, conn: ^ConnState, sub: mqtt.SubscribePac
 			} else {
 				0u16
 			}
-			SendPacket(
+			let sharedRetainPayload = smart_socket.SharedBytes.FromSlice(msg.payload.AsSlice())
+			_ = SendPublishVectored(
 				session,
-				.Publish(mqtt.PublishPacket{
-					dup: false
-					qos: if effQos > 0u8 {
-						.AtLeastOnce
-					} else {
-						.AtMostOnce
-					}
-					retain: true
-					topic: msg.topic
-					packetId: pktId
-					payload: msg.payload
-					properties: if isV5 { msg.properties } else { [] }
-				}),
+				false,
+				if effQos > 0u8 {
+					.AtLeastOnce
+				} else {
+					.AtMostOnce
+				},
+				true,
+				msg.topic,
+				pktId,
+				if isV5 { msg.properties } else { [] },
+				sharedRetainPayload,
 				ver,
 			)
 			ri += 1

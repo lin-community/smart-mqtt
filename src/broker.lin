@@ -143,6 +143,7 @@ def Broker {
 			.None => {}
 		}
 		try self.opts.Validate()
+		let memRep = try ApplyMemoryLimit(self.opts.memoryLimit)
 		let .(host, port) = try ParseListenAddr(self.opts.listenAddr)
 		let rl: ?smart_socket.RateLimiterPlugin[mqtt.Packet] = if self.opts.maxPublishPerSec > 0 {
 			.Some(smart_socket.RateLimiterPlugin[mqtt.Packet].New(
@@ -171,6 +172,7 @@ def Broker {
 			stopping: atomic.Bool.New(false)
 			stopCh: Channel[Bool].New(1)
 			wg: sync.WaitGroup.New()
+			memoryLimitReport: memRep
 		}
 
 		let maxBuf = if self.opts.maxPacketBytes + 16 > 65_536 {
@@ -277,15 +279,44 @@ def Broker {
 	/// Starts the broker and blocks until `Stop()` completes.
 	pub fun Serve(var self) -> Unit ! BrokerError {
 		try self.Start()
+		self.Wait()
+		.Ok(.())
+	}
+
+	/// Blocks until a running broker has finished shutting down (`Stop()` / `Shutdown()`).
+	pub fun Wait(self) {
 		match self.rt {
 			.Some(r) => (*r).wg.Wait()
 			.None => {}
 		}
-		.Ok(.())
 	}
 
-	/// Gracefully stops the reaper, suppresses wills on active sessions, and shuts down the server.
-	pub fun Stop(var self) {
+	/// Starts the broker and blocks until `SIGINT`/`SIGTERM` arrives (via `std.os.ShutdownSignal()`,
+	/// with safe fallback on WASI/non-signal targets) or `Stop()`/`Shutdown()` is called.
+	/// Returns the triggering signal name (e.g. `"SIGTERM"`, `"SIGINT"`), `"manual"`, or `"unsupported"`.
+	pub fun ServeWithShutdownSignal(var self) -> String ! BrokerError {
+		try self.Start()
+		let sigNameBox = Mutex[String].New("manual")
+		let brokerHandle = self
+		let guard = InstallSignalShutdown((sigName: String) => {
+			sigNameBox.Set(sigName)
+			brokerHandle.Shutdown()
+		})
+		defer guard.Close()
+		if !guard.IsActive() {
+			self.Shutdown()
+			return .Ok("unsupported")
+		}
+		match self.rt {
+			.Some(r) => (*r).wg.Wait()
+			.None => {}
+		}
+		.Ok(sigNameBox.Get())
+	}
+
+	/// Gracefully stops the reaper, suppresses wills on active sessions, and shuts down the server
+	/// (callable from signal handlers or concurrent goroutines via value handle).
+	pub fun Shutdown(self) {
 		match self.rt {
 			.Some(r) => {
 				if (*r).stopping.CompareExchange(false, true) {
@@ -313,6 +344,19 @@ def Broker {
 				}
 			}
 			.None => {}
+		}
+	}
+
+	/// Gracefully stops the reaper, suppresses wills on active sessions, and shuts down the server.
+	pub fun Stop(var self) {
+		self.Shutdown()
+	}
+
+	/// Returns the container memory limit report applied when the broker started, or `.None` before `Start()`.
+	pub fun MemoryLimitReport(self) -> ?MemoryLimitReport {
+		match self.rt {
+			.Some(r) => .Some((*r).memoryLimitReport)
+			.None => .None
 		}
 	}
 

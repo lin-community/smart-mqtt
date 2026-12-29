@@ -105,3 +105,160 @@ pub fun EncodeMqttPacket(pkt: mqtt.Packet, version: mqtt.ProtocolVersion) -> Lis
 		.Err(e) => .Err(BrokerError.Protocol(e.ToString()))
 	}
 }
+
+const MQTT_MAX_VAR_INT: I64 = 268_435_455
+
+fun MqttVarIntLen(val: I64) -> I64 {
+	if val < 128 {
+		1
+	} else if val < 16_384 {
+		2
+	} else if val < 2_097_152 {
+		3
+	} else {
+		4
+	}
+}
+
+fun WriteMqttVarInt(dst: List[U8], value: I64) -> Unit ! BrokerError {
+	if value < 0 || value > MQTT_MAX_VAR_INT {
+		return .Err(BrokerError.Protocol("MQTT remaining length out of range: " + value.ToString()))
+	}
+	var x = value
+	for true {
+		var byte = (x % 128) as U8
+		x = x / 128
+		if x > 0 {
+			byte = byte | 0x80u8
+		}
+		dst.Push(byte)
+		if x == 0 {
+			break
+		}
+	}
+	.Ok(.())
+}
+
+fun AppendU16BE(dst: List[U8], v: U16) {
+	dst.Push(((v as I64) >> 8) as U8)
+	dst.Push(((v as I64) & 0xFF) as U8)
+}
+
+/// Encodes ONLY the fixed + variable header of an MQTT 3.1.1 / 5.0 `PUBLISH` packet
+/// (including Remaining Length covering `payloadLen`), without touching or copying the payload.
+///
+/// Designed to pair with `smart_socket.Session.WriteVectoredHeadShared(var head, sharedPayload)`
+/// so fan-out across N subscribers with distinct `packetId` / QoS / DUP / protocol versions
+/// incurs ZERO payload copying.
+pub fun EncodeMqttPublishHeader(
+	dup: Bool,
+	qos: mqtt.QoS,
+	retain: Bool,
+	topic: String,
+	packetId: U16,
+	props: List[mqtt.Property],
+	payloadLen: I64,
+	version: mqtt.ProtocolVersion,
+) -> List[U8] ! BrokerError {
+	if payloadLen < 0 {
+		return .Err(BrokerError.Protocol("PUBLISH payload length must be >= 0"))
+	}
+	let qosVal = qos.ToU8() as I64
+	if qosVal == 0 && dup {
+		return .Err(BrokerError.Protocol("PUBLISH DUP flag must be 0 for QoS 0"))
+	}
+	if qosVal > 0 && packetId == 0u16 {
+		return .Err(BrokerError.Protocol("PUBLISH with QoS > 0 requires non-zero packet identifier"))
+	}
+	if !version.IsV5() || props.Len() == 0 {
+		let topicBytes = topic.Bytes()
+		let topicLen = topicBytes.Len()
+		if topicLen == 0 || topicLen > 65_535 {
+			return .Err(BrokerError.Protocol("PUBLISH topic length out of range"))
+		}
+		let varHeaderLen = 2 + topicLen + (if qosVal > 0 { 2 } else { 0 }) + (if version.IsV5() { 1 } else { 0 })
+		let remLen = varHeaderLen + payloadLen
+		if remLen > MQTT_MAX_VAR_INT {
+			return .Err(BrokerError.Protocol("MQTT PUBLISH remaining length exceeds 268435455"))
+		}
+		var flags = qosVal << 1
+		if dup {
+			flags = flags | 0x08
+		}
+		if retain {
+			flags = flags | 0x01
+		}
+		let head = List[U8].WithCapacity(1 + MqttVarIntLen(remLen) + varHeaderLen)
+		head.Push((0x30 | flags) as U8)
+		try WriteMqttVarInt(head, remLen)
+		AppendU16BE(head, topicLen as U16)
+		head.AppendSlice(topicBytes)
+		if qosVal > 0 {
+			AppendU16BE(head, packetId)
+		}
+		if version.IsV5() {
+			head.Push(0u8)
+		}
+		return .Ok(head)
+	}
+
+	// MQTT 5.0 PUBLISH with properties: encode a 0-payload header template via `mqtt.EncodePacket`
+	// (reusing full MQTT 5.0 property validation/serialization) and rewrite Remaining Length.
+	let hdrOnly = try EncodeMqttPacket(
+		.Publish(mqtt.PublishPacket{
+			dup: dup
+			qos: qos
+			retain: retain
+			topic: topic
+			packetId: packetId
+			payload: []
+			properties: props
+		}),
+		version,
+	)
+	if hdrOnly.Len() < 2 {
+		return .Err(BrokerError.Protocol("encoded MQTT 5.0 PUBLISH header too short"))
+	}
+	var oldVarIntBytes: I64 = 0
+	for 1 + oldVarIntBytes < hdrOnly.Len() && oldVarIntBytes < 4 {
+		let b = hdrOnly[1 + oldVarIntBytes]
+		oldVarIntBytes += 1
+		if (b & 0x80u8) == 0u8 {
+			break
+		}
+	}
+	let varHeaderStart = 1 + oldVarIntBytes
+	let varHeaderLen = hdrOnly.Len() - varHeaderStart
+	let remLen = varHeaderLen + payloadLen
+	if remLen > MQTT_MAX_VAR_INT {
+		return .Err(BrokerError.Protocol("MQTT 5.0 PUBLISH remaining length exceeds 268435455"))
+	}
+	let head = List[U8].WithCapacity(1 + MqttVarIntLen(remLen) + varHeaderLen)
+	head.Push(hdrOnly[0])
+	try WriteMqttVarInt(head, remLen)
+	if varHeaderLen > 0 {
+		head.AppendSlice(hdrOnly.AsSlice()[varHeaderStart..hdrOnly.Len()])
+	}
+	.Ok(head)
+}
+
+/// Sends an MQTT `PUBLISH` frame using `smart-socket` zero-copy vectored I/O
+/// (`Session.WriteVectoredHeadShared`): encodes only this subscriber's small variable header
+/// and shares the immutable `payload` buffer without copying payload bytes.
+pub fun SendPublishVectored(
+	session: smart_socket.Session,
+	dup: Bool,
+	qos: mqtt.QoS,
+	retain: Bool,
+	topic: String,
+	packetId: U16,
+	props: List[mqtt.Property],
+	payload: smart_socket.SharedBytes,
+	version: mqtt.ProtocolVersion,
+) -> Unit ! BrokerError {
+	var head = try EncodeMqttPublishHeader(dup, qos, retain, topic, packetId, props, payload.Len(), version)
+	match session.WriteVectoredHeadShared(var head, payload) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(BrokerError.Io(e.ToString()))
+	}
+}

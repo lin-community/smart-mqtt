@@ -1,0 +1,17 @@
+//! Native GC soft memory limit adapter backed by `std.runtime.SetMemoryLimit`.
+
+@file:When(BuildTarget.HAS_GC && BuildTarget.HAS_THREADS)
+
+import std.runtime
+
+fun PlatformSupportsMemoryLimit() -> Bool {
+	true
+}
+
+fun PlatformSetMemoryLimit(limitBytes: I64) -> I64 {
+	runtime.SetMemoryLimit(limitBytes)
+}
+
+fun PlatformCurrentMemoryLimit() -> I64 {
+	runtime.SetMemoryLimit(-1)
+}

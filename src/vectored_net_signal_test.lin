@@ -1,0 +1,142 @@
+//! Loopback zero-copy shared fan-out (`WriteVectoredHeadShared`) and native OS `SIGTERM`
+//! graceful shutdown E2E tests for `smart-mqtt 0.1.2`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.IS_UNIX && BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import mqtt
+import std.os
+import std.process
+import std.testing
+import std.time
+
+fun SendSelfUnixSignalMqtt(sigName: String) -> Bool {
+	var cmd = process.Command.New("/bin/sh")
+	cmd.Args(["-c", "kill -" + sigName + " $PPID"])
+	cmd.Stdout(.Null)
+	cmd.Stderr(.Null)
+	match cmd.Status() {
+		.Ok(code) => code == 0
+		.Err(_) => false
+	}
+}
+
+@Test
+pub fun TestZeroCopySharedFanOutMixedQosAndVersions(t: ^testing.Test) {
+	let origMem = CurrentMemoryLimitBytes()
+	defer {
+		_ = ApplyMemoryLimitBytes(origMem)
+	}
+
+	var broker = t.AssertOk(StartTestBroker(BrokerOptions{ listenAddr: "127.0.0.1:0"; memoryLimit: "512MiB" }))
+	defer {
+		broker.Stop()
+	}
+
+	if SupportsMemoryLimit() {
+		let mrep = t.AssertSome(broker.MemoryLimitReport())
+		t.Assert(mrep.applied)
+		t.Equal(mrep.limitBytes, 512 * 1024 * 1024)
+		t.Equal(CurrentMemoryLimitBytes(), 512 * 1024 * 1024)
+	}
+
+	let port = broker.BoundPort()
+
+	// Connect 4 subscribers: v3.1.1 QoS 0, v3.1.1 QoS 1, v5 QoS 0, v5 QoS 1.
+	var sub3q0 = t.AssertOk(ConnectClient(port, "fan-v3-q0", .V311, 4_000))
+	defer sub3q0.Close()
+	var sub3q1 = t.AssertOk(ConnectClient(port, "fan-v3-q1", .V311, 4_000))
+	defer sub3q1.Close()
+	var sub5q0 = t.AssertOk(ConnectClient(port, "fan-v5-q0", .V5, 4_000))
+	defer sub5q0.Close()
+	var sub5q1 = t.AssertOk(ConnectClient(port, "fan-v5-q1", .V5, 4_000))
+	defer sub5q1.Close()
+
+	t.Equal(t.AssertOk(sub3q0.Subscribe("telemetry/#", .AtMostOnce)), 0u8)
+	t.Equal(t.AssertOk(sub3q1.Subscribe("telemetry/#", .AtLeastOnce)), 1u8)
+	t.Equal(t.AssertOk(sub5q0.Subscribe("telemetry/#", .AtMostOnce)), 0u8)
+	t.Equal(t.AssertOk(sub5q1.Subscribe("telemetry/#", .AtLeastOnce)), 1u8)
+
+	// Build a 32KiB deterministic payload published once with QoS 1 + MQTT 5.0 User Property.
+	let payload = List[U8].WithCapacity(32_768)
+	var i: I64 = 0
+	for i < 32_768 {
+		payload.Push((i * 73 + 19 & 0xFF) as U8)
+		i += 1
+	}
+
+	var pubCli = t.AssertOk(ConnectClient(port, "fan-v5-pub", .V5, 4_000))
+	defer pubCli.Close()
+	_ = t.AssertOk(pubCli.PublishWithProperties(
+		"telemetry/fanout/32k",
+		payload,
+		.AtLeastOnce,
+		true,
+		[mqtt.Property.User("batch", "zero-copy")],
+	))
+
+	let m30 = t.AssertOk(sub3q0.NextMessage())
+	let m31 = t.AssertOk(sub3q1.NextMessage())
+	let m50 = t.AssertOk(sub5q0.NextMessage())
+	let m51 = t.AssertOk(sub5q1.NextMessage())
+
+	t.Equal(m30.qos.ToU8(), 0u8)
+	t.Equal(m31.qos.ToU8(), 1u8)
+	t.Equal(m50.qos.ToU8(), 0u8)
+	t.Equal(m51.qos.ToU8(), 1u8)
+	t.Assert(m31.packetId > 0u16)
+	t.Assert(m51.packetId > 0u16)
+	t.Assert(m50.properties.Len() >= 1)
+	t.Assert(m51.properties.Len() >= 1)
+	t.Equal(m30.payload.Len(), 32_768)
+	t.Equal(m31.payload.Len(), 32_768)
+	t.Equal(m50.payload.Len(), 32_768)
+	t.Equal(m51.payload.Len(), 32_768)
+
+	var idx: I64 = 0
+	for idx < 32_768 {
+		let exp = payload[idx]
+		if m30.payload[idx] != exp || m31.payload[idx] != exp || m50.payload[idx] != exp || m51.payload[idx] != exp {
+			t.Fail("payload byte mismatch at offset " + idx.ToString())
+			return
+		}
+		idx += 1
+	}
+
+	// Late subscriber also receives retained 32KiB message via vectored delivery!
+	var lateSub = t.AssertOk(ConnectClient(port, "fan-late-v5", .V5, 4_000))
+	defer lateSub.Close()
+	t.Equal(t.AssertOk(lateSub.Subscribe("telemetry/#", .AtLeastOnce)), 1u8)
+	let mRet = t.AssertOk(lateSub.NextMessage())
+	t.Assert(mRet.retain)
+	t.Equal(mRet.payload.Len(), 32_768)
+	t.Equal(mRet.payload[0], payload[0])
+	t.Equal(mRet.payload[32_767], payload[32_767])
+}
+
+@Test
+pub fun TestBrokerServeWithShutdownSignalSigterm(t: ^testing.Test) {
+	t.Assert(SupportsOsSignals())
+
+	// Keep SIGTERM trapped before ServeWithShutdownSignal installs its watcher.
+	var guard = t.AssertOk(os.ShutdownSignal())
+	defer guard.Close()
+
+	let finished = box atomic.Bool.New(false)
+	let sender = spawn {
+		time.SleepMillis(40)
+		var tries: I64 = 0
+		for !(*finished).Load() && tries < 25 {
+			_ = SendSelfUnixSignalMqtt("TERM")
+			time.SleepMillis(40)
+			tries += 1
+		}
+	}
+
+	var broker = Broker.New(BrokerOptions{ listenAddr: "127.0.0.1:0" })
+	let sigName = t.AssertOk(broker.ServeWithShutdownSignal())
+	(*finished).Store(true)
+	_ = sender.Join()
+
+	t.Equal(sigName, "SIGTERM")
+}

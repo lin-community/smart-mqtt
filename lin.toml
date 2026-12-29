@@ -1,6 +1,6 @@
 [package]
 name = "smart-mqtt"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin single-binary lightweight MQTT 3.1.1 / 5.0 broker (Mosquitto-lite + embeddable library) built on smart-socket and mqtt."
@@ -12,5 +12,5 @@ name = "smart-mqtt"
 entry = "cmd/smart-mqtt"
 
 [dependencies]
-smart_socket = { pkg = "lin-community/smart-socket", version = ">=0.2.0" }
+smart_socket = { pkg = "lin-community/smart-socket", version = "^0.2.3" }
 "lin-community/mqtt" = ">=0.1.1"

@@ -1,0 +1,26 @@
+//! Safe no-op graceful-shutdown fallback on targets without OS signal threads (e.g. `wasm32-wasi`).
+
+@file:When(!BuildTarget.HAS_PROCESS || !BuildTarget.HAS_THREADS || (BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX))
+
+fun PlatformSupportsOsSignals() -> Bool {
+	false
+}
+
+/// Safe no-op shutdown guard on targets without OS signal delivery.
+pub struct SignalShutdownGuard {
+	active: Bool
+}
+
+def SignalShutdownGuard {
+	pub fun IsActive(self) -> Bool {
+		self.active
+	}
+
+	pub fun Close(self) {}
+}
+
+/// Safe no-op fallback on targets without OS signal delivery.
+pub fun InstallSignalShutdown(onShutdown: (String) -> Unit) -> SignalShutdownGuard {
+	_ = onShutdown
+	SignalShutdownGuard{ active: false }
+}
