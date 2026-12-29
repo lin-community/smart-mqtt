@@ -13,12 +13,12 @@ Pure-Lin, zero-FFI, single-binary lightweight **MQTT 3.1.1 / 5.0 Broker** (Mosqu
 - **Zero-Copy QoS 0 Fan-Out**: Encodes each QoS 0 broadcast **once per protocol version** into immutable `smart_socket.SharedBytes` and fans out via `Session.WriteShared`.
 - **Fail-Closed Security & Limits**: Pre-allocation Variable Byte Integer `maxPacketBytes` check, `maxClients`, `maxTopicBytes`, `maxTopicLevels`, `maxSubscriptionsPerClient`, bounded `RetainStore`, constant-time `StaticUsersAuth`, `AclHook`, `KeepAlive` timeout reaper, and optional `RateLimiterPlugin`.
 - **Native TLS 1.3 & Custom Transports**: Built-in `std.tls` (`BrokerOptions.tlsServer`) plus pluggable `WithTransportAdapter` (e.g., TLCP or mTLS).
-- **Zero-Leak Topic Trie**: Full `+`/`#` wildcard matching, MQTT-4.7.2-1 `$SYS` isolation, per-client dedup upgrading QoS, and automatic empty-branch pruning on unsubscribe/disconnect.
+- **Zero-Leak Topic Trie**: Full `+`/`#` wildcard matching (stack-based `TopicSpan` avoiding per-call `List[String]` allocations), MQTT-4.7.2-1 `$SYS` isolation, per-client dedup upgrading QoS, and automatic empty-branch pruning on unsubscribe/disconnect.
 - **Deterministic Will & Takeover Handling**: Atomic per-session `suppressWill` guarantees clean `DISCONNECT` and same-`ClientId` takeover never fire stale Wills (`--race` clean).
 
 ## Comparison vs Mosquitto
 
-| Dimension | `smart-mqtt` (0.1.0) | Mosquitto |
+| Dimension | `smart-mqtt` (0.1.1) | Mosquitto |
 |---|---|---|
 | Runtime / Deps | 100% Pure Lin, static single binary | C + optional OpenSSL / libwebsockets |
 | Embeddable in-process | Native (`Broker.New` + `PublishLocal`) | C library wrapper required |
@@ -29,11 +29,11 @@ Pure-Lin, zero-FFI, single-binary lightweight **MQTT 3.1.1 / 5.0 Broker** (Mosqu
 
 ## Installation
 
-Add to `lin.toml`:
+Requires Lin `>=0.22.0`. Add to `lin.toml`:
 
 ```toml
 [dependencies]
-smart_mqtt = { pkg = "lin-community/smart-mqtt", version = ">=0.1.0" }
+smart_mqtt = { pkg = "lin-community/smart-mqtt", version = ">=0.1.1" }
 ```
 
 Or build the standalone CLI binary:

@@ -13,12 +13,12 @@
 - **QoS 0 零拷贝广播扇出**：按协议版本仅编码 **1 次**并装入 `smart_socket.SharedBytes`，通过 `Session.WriteShared` 扇出给全部订阅者。
 - **Fail-Closed 安全与资源预算**：分配前 VarInt `maxPacketBytes` 预检、`maxClients`、`maxTopicBytes`、`maxTopicLevels`、`maxSubscriptionsPerClient`、有界 `RetainStore`、常量时间 `StaticUsersAuth`、`AclHook`、`KeepAlive` 超时踢人与可选 `RateLimiterPlugin`。
 - **原生 TLS 1.3 与可插拔传输**：内置 `std.tls`（`BrokerOptions.tlsServer`）并支持 `WithTransportAdapter`（可外部接入国密 TLCP 等传输层）。
-- **零泄漏通配符订阅树**：支持 `+`/`#`、MQTT-4.7.2-1 `$SYS` 隔离、同客户端去重取最高 QoS、退订/断连自动剪除空分支（活跃节点归零）。
+- **零泄漏通配符订阅树**：支持 `+`/`#`（基于栈上 `TopicSpan` 匹配，避免每次调用分配 `List[String]`）、MQTT-4.7.2-1 `$SYS` 隔离、同客户端去重取最高 QoS、退订/断连自动剪除空分支（活跃节点归零）。
 - **精确遗嘱与同 ClientId 接管**：每会话原子标记 `suppressWill`，确保正常 `DISCONNECT` 与同 `ClientId` 踢旧接管绝不误发遗嘱（`--race` 零竞争）。
 
 ## 与 Mosquitto 对比
 
-| 维度 | `smart-mqtt` (0.1.0) | Mosquitto |
+| 维度 | `smart-mqtt` (0.1.1) | Mosquitto |
 |---|---|---|
 | 运行时与依赖 | 100% 纯 Lin，静态单二进制 | C + 可选 OpenSSL / libwebsockets |
 | 进程内嵌入 | 原生支持（`Broker.New` + `PublishLocal`） | 需封装 C 库 |
@@ -29,11 +29,11 @@
 
 ## 安装
 
-在 `lin.toml` 中添加依赖：
+要求 Lin `>=0.22.0`。在 `lin.toml` 中添加依赖：
 
 ```toml
 [dependencies]
-smart_mqtt = { pkg = "lin-community/smart-mqtt", version = ">=0.1.0" }
+smart_mqtt = { pkg = "lin-community/smart-mqtt", version = ">=0.1.1" }
 ```
 
 或编译独立 CLI 二进制：
