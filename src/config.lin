@@ -24,10 +24,10 @@ const SUBACK_V5_TOPIC_FILTER_INVALID: U8 = 0x8Fu8
 const PUBACK_V5_NOT_AUTHORIZED: U8 = 0x87u8
 
 /// Authentication callback aligned with `mqtt.ConnectPacket` (`password: ?List[U8]`).
-pub type AuthHook = (String, ?String, ?List[U8]) -> Bool
+pub alias AuthHook = (String, ?String, ?List[U8]) -> Bool
 
 /// Authorization callback for publish (`isPublish = true`) and subscribe (`isPublish = false`).
-pub type AclHook = (String, ?String, String, Bool) -> Bool
+pub alias AclHook = (String, ?String, String, Bool) -> Bool
 
 /// Connection metadata passed to observability hooks.
 pub struct ClientInfo {

@@ -1,7 +1,7 @@
 [package]
 name = "smart-mqtt"
 version = "0.1.1"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin single-binary lightweight MQTT 3.1.1 / 5.0 broker (Mosquitto-lite + embeddable library) built on smart-socket and mqtt."
 description_zh = "基于 smart-socket 与 mqtt 构建的纯 Lin 单二进制轻量 MQTT 3.1.1 / 5.0 Broker（Mosquitto 平替 + 可内嵌库）。"

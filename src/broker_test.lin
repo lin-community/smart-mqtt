@@ -104,7 +104,7 @@ fun ConnectClient(
 	mqtt.Client.ConnectWithOptions(opts)
 }
 
-fun ReadTlsPacket(var ts: tls.Stream, var dec: mqtt.Decoder) -> mqtt.Packet ! mqtt.MqttError {
+fun ReadTlsPacket(var ts: tls.Stream[net.TcpStream], var dec: mqtt.Decoder) -> mqtt.Packet ! mqtt.MqttError {
 	for true {
 		if let .Some(pkt) = try dec.DecodeNext() {
 			return .Ok(pkt)
