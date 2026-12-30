@@ -82,9 +82,7 @@ pub fun MqttProtocol(version: mqtt.ProtocolVersion, maxPacketBytes: I64) -> smar
 				return .Ok(.None)
 			}
 
-			let frame = List[U8].WithCapacity(totalLen)
-			frame.AppendSlice(buf.PeekSlice(0, totalLen))
-			match mqtt.DecodePacket(frame, version) {
+			match mqtt.DecodePacketSlice(buf.PeekSlice(0, totalLen), version) {
 				.Ok(pkt) => {
 					buf.Consume(totalLen)
 					.Ok(.Some(pkt))
@@ -93,11 +91,8 @@ pub fun MqttProtocol(version: mqtt.ProtocolVersion, maxPacketBytes: I64) -> smar
 			}
 		}
 		encode: (pkt, var out) => {
-			match mqtt.EncodePacket(pkt, version) {
-				.Ok(bytes) => {
-					out.AppendSlice(bytes.AsSlice())
-					.Ok(.())
-				}
+			match mqtt.EncodePacketInto(pkt, version, out) {
+				.Ok(_) => .Ok(.())
 				.Err(e) => .Err(smart_socket.SocketError.New(.Protocol, e.ToString()))
 			}
 		}
@@ -114,6 +109,7 @@ pub fun EncodeMqttPacket(pkt: mqtt.Packet, version: mqtt.ProtocolVersion) -> Lis
 
 const MQTT_MAX_VAR_INT: I64 = 268_435_455
 
+@Inline
 fun MqttVarIntLen(val: I64) -> I64 {
 	if val < 128 {
 		1
@@ -126,14 +122,15 @@ fun MqttVarIntLen(val: I64) -> I64 {
 	}
 }
 
+@Inline
 fun WriteMqttVarInt(dst: List[U8], value: I64) -> Unit ! BrokerError {
 	if value < 0 || value > MQTT_MAX_VAR_INT {
 		return .Err(BrokerError.Protocol("MQTT remaining length out of range: " + value.ToString()))
 	}
 	var x = value
 	for true {
-		var byte = (x % 128) as U8
-		x = x / 128
+		var byte = (x & 0x7F) as U8
+		x = x >> 7
 		if x > 0 {
 			byte = byte | 0x80u8
 		}
@@ -145,6 +142,7 @@ fun WriteMqttVarInt(dst: List[U8], value: I64) -> Unit ! BrokerError {
 	.Ok(.())
 }
 
+@Inline
 fun AppendU16BE(dst: List[U8], v: U16) {
 	dst.Push(((v as I64) >> 8) as U8)
 	dst.Push(((v as I64) & 0xFF) as U8)

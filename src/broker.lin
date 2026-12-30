@@ -199,6 +199,7 @@ def Broker {
 						return
 					}
 				}
+				(*conn).lastReadMs.Store(smart_socket.NowMs())
 				match pkt {
 					.Connect(c) => HandleConnect(rt, conn, c)
 					other => {
@@ -236,10 +237,12 @@ def Broker {
 			.WithOptions(sockOpts)
 			.WithProtocolFactory { session =>
 				let sw = smart_socket.SwitchableProtocol[mqtt.Packet].New(MqttProtocol(.V311, (*rt).opts.maxPacketBytes))
+				let nowMs = smart_socket.NowMs()
 				let conn = box ConnState{
 					session: session
 					switcher: sw
-					connectedAtMs: smart_socket.NowMs()
+					connectedAtMs: nowMs
+					lastReadMs: atomic.I64.New(nowMs)
 					connected: atomic.Bool.New(false)
 					isV5: atomic.Bool.New(false)
 					suppressWill: atomic.Bool.New(false)

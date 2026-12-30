@@ -1,8 +1,6 @@
 //! Thread-safe MQTT topic wildcard subscription trie (`+`, `#`, `$SYS` isolation,
 //! per-client QoS-upgrading deduplication, and empty-branch pruning).
 
-import std.sync
-
 /// A deduplicated matched subscriber with its highest effective granted QoS.
 pub struct SubscriberEntry {
 	pub sessionId: I64
@@ -11,24 +9,26 @@ pub struct SubscriberEntry {
 
 /// Splits an MQTT topic name or filter on `/`, preserving empty levels.
 pub fun SplitTopicLevels(topic: String) -> List[String] {
-	let levels = List[String].New()
-	let n = topic.Len()
+	let bs = topic.Bytes()
+	let n = bs.Len()
+	let levels = List[String].WithCapacity(4)
 	var start: I64 = 0
 	var i: I64 = 0
 	for i < n {
-		if topic.ByteAt(i) == b'/' {
-			levels.Push(String.FromBytes(topic.Bytes()[start..i]))
+		if bs[i] == b'/' {
+			levels.Push(topic.Slice(start, i))
 			start = i + 1
 		}
 		i += 1
 	}
-	levels.Push(String.FromBytes(topic.Bytes()[start..n]))
+	levels.Push(topic.Slice(start, n))
 	levels
 }
 
 /// Validates an MQTT Publish Topic Name (no wildcards `+`/`#`, no NUL, bounded size & depth).
 pub fun ValidateTopicName(topic: String, maxBytes: I64, maxLevels: I64) -> Unit ! BrokerError {
-	let n = topic.Len()
+	let bs = topic.Bytes()
+	let n = bs.Len()
 	if n == 0 {
 		return .Err(BrokerError.InvalidTopic("topic name must not be empty"))
 	}
@@ -38,7 +38,7 @@ pub fun ValidateTopicName(topic: String, maxBytes: I64, maxLevels: I64) -> Unit 
 	var levels: I64 = 1
 	var i: I64 = 0
 	for i < n {
-		let b = topic.ByteAt(i)
+		let b = bs[i]
 		if b == 0u8 {
 			return .Err(BrokerError.InvalidTopic("topic name must not contain NUL byte"))
 		}
@@ -58,85 +58,117 @@ pub fun ValidateTopicName(topic: String, maxBytes: I64, maxLevels: I64) -> Unit 
 
 /// Validates an MQTT Subscribe/Unsubscribe Topic Filter per OASIS MQTT 3.1.1 §4.7.1.
 pub fun ValidateTopicFilter(filter: String, maxBytes: I64, maxLevels: I64) -> Unit ! BrokerError {
-	let n = filter.Len()
+	let bs = filter.Bytes()
+	let n = bs.Len()
 	if n == 0 {
 		return .Err(BrokerError.InvalidTopic("topic filter must not be empty"))
 	}
 	if maxBytes > 0 && n > maxBytes {
 		return .Err(BrokerError.LimitExceeded("topic filter exceeds maxTopicBytes"))
 	}
+	var levels: I64 = 1
+	var levelStart: I64 = 0
+	var hasPlus = false
+	var hasHash = false
 	var i: I64 = 0
 	for i < n {
-		if filter.ByteAt(i) == 0u8 {
+		let b = bs[i]
+		if b == 0u8 {
 			return .Err(BrokerError.InvalidTopic("topic filter must not contain NUL byte"))
+		}
+		if b == b'+' {
+			hasPlus = true
+		} else if b == b'#' {
+			hasHash = true
+		} else if b == b'/' {
+			let segLen = i - levelStart
+			if hasPlus && segLen != 1 {
+				return .Err(BrokerError.InvalidTopic("single-level wildcard '+' must occupy an entire level"))
+			}
+			if hasHash {
+				return .Err(BrokerError.InvalidTopic("multi-level wildcard '#' must be alone in the last level"))
+			}
+			levels += 1
+			if maxLevels > 0 && levels > maxLevels {
+				return .Err(BrokerError.LimitExceeded("topic filter exceeds maxTopicLevels"))
+			}
+			levelStart = i + 1
+			hasPlus = false
+			hasHash = false
 		}
 		i += 1
 	}
-	let levels = SplitTopicLevels(filter)
-	if maxLevels > 0 && levels.Len() > maxLevels {
-		return .Err(BrokerError.LimitExceeded("topic filter exceeds maxTopicLevels"))
+	let lastLen = n - levelStart
+	if hasPlus && lastLen != 1 {
+		return .Err(BrokerError.InvalidTopic("single-level wildcard '+' must occupy an entire level"))
 	}
-	var li: I64 = 0
-	for li < levels.Len() {
-		let seg = levels[li]
-		var hasPlus = false
-		var hasHash = false
-		var j: I64 = 0
-		for j < seg.Len() {
-			let b = seg.ByteAt(j)
-			if b == b'+' {
-				hasPlus = true
-			}
-			if b == b'#' {
-				hasHash = true
-			}
-			j += 1
-		}
-		if hasPlus && seg.Len() != 1 {
-			return .Err(BrokerError.InvalidTopic("single-level wildcard '+' must occupy an entire level"))
-		}
-		if hasHash {
-			if seg.Len() != 1 || li != levels.Len() - 1 {
-				return .Err(BrokerError.InvalidTopic("multi-level wildcard '#' must be alone in the last level"))
-			}
-		}
-		li += 1
+	if hasHash && lastLen != 1 {
+		return .Err(BrokerError.InvalidTopic("multi-level wildcard '#' must be alone in the last level"))
 	}
 	.Ok(.())
 }
 
-/// Checks whether a concrete `topic` matches `filter`, enforcing MQTT-4.7.2-1 `$SYS` isolation.
-pub fun TopicMatchesFilter(topic: String, filter: String) -> Bool {
-	let tLevels = SplitTopicLevels(topic)
-	let fLevels = SplitTopicLevels(filter)
-	if tLevels.Len() == 0 || fLevels.Len() == 0 {
+@Inline
+fun SliceBytesEq(a: Slice[U8], aStart: I64, aEnd: I64, b: Slice[U8], bStart: I64, bEnd: I64) -> Bool {
+	let len = aEnd - aStart
+	if len != bEnd - bStart {
 		return false
 	}
+	var i: I64 = 0
+	for i < len {
+		if a[aStart + i] != b[bStart + i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
 
-	let topicIsSys = tLevels[0].Len() > 0 && tLevels[0].ByteAt(0) == b'$'
-	let filterIsSys = fLevels[0].Len() > 0 && fLevels[0].ByteAt(0) == b'$'
+/// Checks whether a concrete `topic` matches `filter`, enforcing MQTT-4.7.2-1 `$SYS` isolation.
+pub fun TopicMatchesFilter(topic: String, filter: String) -> Bool {
+	let tBytes = topic.Bytes()
+	let fBytes = filter.Bytes()
+	let tLen = tBytes.Len()
+	let fLen = fBytes.Len()
+
+	let topicIsSys = tLen > 0 && tBytes[0] == b'$'
+	let filterIsSys = fLen > 0 && fBytes[0] == b'$'
 	// MQTT-4.7.2-1: leading `+` or `#` MUST NOT match `$`-prefixed topics.
 	if topicIsSys && !filterIsSys {
 		return false
 	}
 
-	var ti: I64 = 0
-	var fi: I64 = 0
-	for fi < fLevels.Len() {
-		let fseg = fLevels[fi]
-		if fseg == "#" {
+	var ts: I64 = 0
+	var fs: I64 = 0
+	var tHasNext = true
+	var fHasNext = true
+	for fHasNext {
+		var fe = fs
+		for fe < fLen && fBytes[fe] != b'/' {
+			fe += 1
+		}
+		let segLen = fe - fs
+		if segLen == 1 && fBytes[fs] == b'#' {
 			return true
 		}
-		if ti >= tLevels.Len() {
+		if !tHasNext {
 			return false
 		}
-		if fseg != "+" && fseg != tLevels[ti] {
-			return false
+		var te = ts
+		for te < tLen && tBytes[te] != b'/' {
+			te += 1
 		}
-		ti += 1
-		fi += 1
+		if !(segLen == 1 && fBytes[fs] == b'+') {
+			if !SliceBytesEq(fBytes, fs, fe, tBytes, ts, te) {
+				return false
+			}
+		}
+		fHasNext = fe < fLen
+		fs = fe + 1
+		tHasNext = te < tLen
+		ts = te + 1
 	}
-	ti == tLevels.Len()
+	!tHasNext
 }
 
 struct TrieNode {
@@ -172,6 +204,7 @@ struct TrieState {
 	subCount: I64
 }
 
+@Inline
 fun RecordBest(best: Map[I64, U8], sid: I64, qos: U8) {
 	match best.Get(sid) {
 		.Some(prev) => {
@@ -183,35 +216,101 @@ fun RecordBest(best: Map[I64, U8], sid: I64, qos: U8) {
 	}
 }
 
-fun CollectSubs(node: ^TrieNode, best: Map[I64, U8]) {
-	for sid, qos in (*node).subs {
-		RecordBest(best, sid, qos)
+/// Lazy subscriber collector: avoids allocating a dedup `Map` when 0 or 1 trie buckets match.
+struct MatchCollector {
+	first: ?Map[I64, U8]
+	merged: ?Map[I64, U8]
+}
+
+def MatchCollector {
+	@Inline
+	fun AddMap(var self, m: Map[I64, U8]) {
+		if m.Len() == 0 {
+			return
+		}
+		match self.merged {
+			.Some(best) => {
+				for sid, qos in m {
+					RecordBest(best, sid, qos)
+				}
+			}
+			.None => match self.first {
+				.None => {
+					self.first = .Some(m)
+				}
+				.Some(prev) => {
+					let best = Map[I64, U8].WithCapacity(prev.Len() + m.Len())
+					for sid, qos in prev {
+						best.Set(sid, qos)
+					}
+					for sid, qos in m {
+						RecordBest(best, sid, qos)
+					}
+					self.merged = .Some(best)
+				}
+			}
+		}
+	}
+
+	fun IntoList(self) -> List[SubscriberEntry] {
+		match self.merged {
+			.Some(best) => {
+				let out = List[SubscriberEntry].WithCapacity(best.Len())
+				for sid, qos in best {
+					out.Push(SubscriberEntry{ sessionId: sid; qos: qos })
+				}
+				out
+			}
+			.None => match self.first {
+				.Some(m) => {
+					let out = List[SubscriberEntry].WithCapacity(m.Len())
+					for sid, qos in m {
+						out.Push(SubscriberEntry{ sessionId: sid; qos: qos })
+					}
+					out
+				}
+				.None => []
+			}
+		}
 	}
 }
 
-fun CollectMultiSubs(node: ^TrieNode, best: Map[I64, U8]) {
-	for sid, qos in (*node).multiSubs {
-		RecordBest(best, sid, qos)
+fun MatchNodeRaw(
+	node: ^TrieNode,
+	topic: String,
+	raw: Slice[U8],
+	pos: I64,
+	n: I64,
+	atRoot: Bool,
+	done: Bool,
+	var col: MatchCollector,
+) {
+	let isSysAtRoot = atRoot && pos < n && raw[pos] == b'$'
+	if !isSysAtRoot && (*node).multiSubs.Len() > 0 {
+		col.AddMap((*node).multiSubs)
 	}
-}
-
-fun MatchNode(node: ^TrieNode, levels: List[String], depth: I64, best: Map[I64, U8]) {
-	let isSysAtRoot = depth == 0 && levels[0].Len() > 0 && levels[0].ByteAt(0) == b'$'
-	if !isSysAtRoot {
-		CollectMultiSubs(node, best)
-	}
-	if depth == levels.Len() {
-		CollectSubs(node, best)
+	if done {
+		if (*node).subs.Len() > 0 {
+			col.AddMap((*node).subs)
+		}
 		return
 	}
-	let seg = levels[depth]
-	match (*node).children.Get(seg) {
-		.Some(child) => MatchNode(child, levels, depth + 1, best)
-		.None => {}
+	var segEnd = pos
+	for segEnd < n && raw[segEnd] != b'/' {
+		segEnd += 1
+	}
+	let nextDone = segEnd >= n
+	let nextPos = if nextDone { n } else { segEnd + 1 }
+	if (*node).children.Len() > 0 {
+		let seg = topic.Slice(pos, segEnd)
+		match (*node).children.Get(seg) {
+			.Some(child) => MatchNodeRaw(child, topic, raw, nextPos, n, false, nextDone, var col)
+			.None => {}
+		}
 	}
 	if !isSysAtRoot {
 		match (*node).singleWild {
-			.Some(wild) => MatchNode(wild, levels, depth + 1, best)
+			.Some(wild) => MatchNodeRaw(wild, topic, raw, nextPos, n, false, nextDone, var col)
 			.None => {}
 		}
 	}
@@ -260,43 +359,6 @@ fun RemoveFromTrie(state: ^TrieState, node: ^TrieNode, levels: List[String], dep
 	}
 }
 
-struct TopicSpan {
-	start: I64
-	end: I64
-}
-
-fun MatchNodeSpans(
-	node: ^TrieNode,
-	raw: Slice[U8],
-	spans: Array[TopicSpan, 16],
-	count: I64,
-	depth: I64,
-	best: Map[I64, U8],
-) {
-	let isSysAtRoot = depth == 0 && spans[0].end > spans[0].start && raw[spans[0].start] == b'$'
-	if !isSysAtRoot {
-		CollectMultiSubs(node, best)
-	}
-	if depth == count {
-		CollectSubs(node, best)
-		return
-	}
-	if (*node).children.Len() > 0 {
-		let sp = spans[depth]
-		let seg = String.FromBytes(raw[sp.start..sp.end])
-		match (*node).children.Get(seg) {
-			.Some(child) => MatchNodeSpans(child, raw, spans, count, depth + 1, best)
-			.None => {}
-		}
-	}
-	if !isSysAtRoot {
-		match (*node).singleWild {
-			.Some(wild) => MatchNodeSpans(wild, raw, spans, count, depth + 1, best)
-			.None => {}
-		}
-	}
-}
-
 /// Thread-safe MQTT topic wildcard subscription tree.
 pub struct TopicTrie {
 	state: Mutex[TrieState]
@@ -336,7 +398,6 @@ def TopicTrie {
 			var cur = (*st).root
 			var i: I64 = 0
 			for i < levels.Len() {
-
 				let seg = levels[i]
 				if seg == "#" {
 					let existed = (*cur).multiSubs.Has(sessionId)
@@ -422,45 +483,14 @@ def TopicTrie {
 	///
 	/// Deduplicates by `sessionId` and keeps the highest matched QoS for each client.
 	pub fun Match(self, topic: String) -> List[SubscriberEntry] {
-		let raw = topic.Bytes()
-		let n = raw.Len()
-		var spans = Array[TopicSpan, 16].Zero()
-		var count: I64 = 0
-		var start: I64 = 0
-		var i: I64 = 0
-		var overflow = false
-		for i < n {
-			if raw[i] == b'/' {
-				if count >= 16 {
-					overflow = true
-					break
-				}
-				spans[count] = TopicSpan{ start: start; end: i }
-				count += 1
-				start = i + 1
-			}
-			i += 1
-		}
-		if !overflow && count < 16 {
-			spans[count] = TopicSpan{ start: start; end: n }
-			count += 1
-			let best = Map[I64, U8].New()
-			self.state.With { st => MatchNodeSpans((*st).root, raw, spans, count, 0, best) }
-			let out = List[SubscriberEntry].WithCapacity(best.Len())
-			for sid, qos in best {
-				out.Push(SubscriberEntry{ sessionId: sid; qos: qos })
-			}
-			return out
-		}
-		let levels = SplitTopicLevels(topic)
 		self.state.With { st =>
-			let best = Map[I64, U8].New()
-			MatchNode((*st).root, levels, 0, best)
-			let out = List[SubscriberEntry].WithCapacity(best.Len())
-			for sid, qos in best {
-				out.Push(SubscriberEntry{ sessionId: sid; qos: qos })
+			if (*st).subCount == 0 {
+				return []
 			}
-			out
+			let raw = topic.Bytes()
+			var col = MatchCollector{ first: .None; merged: .None }
+			MatchNodeRaw((*st).root, topic, raw, 0, raw.Len(), true, false, var col)
+			col.IntoList()
 		}
 	}
 

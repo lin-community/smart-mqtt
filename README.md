@@ -18,7 +18,7 @@ Pure-Lin, zero-FFI, single-binary lightweight **MQTT 3.1.1 / 5.0 Broker** (Mosqu
 
 ## Comparison vs Mosquitto
 
-| Dimension | `smart-mqtt` (0.1.1) | Mosquitto |
+| Dimension | `smart-mqtt` (0.1.4) | Mosquitto |
 |---|---|---|
 | Runtime / Deps | 100% Pure Lin, static single binary | C + optional OpenSSL / libwebsockets |
 | Embeddable in-process | Native (`Broker.New` + `PublishLocal`) | C library wrapper required |
@@ -33,7 +33,7 @@ Requires Lin `>=0.22.0`. Add to `lin.toml`:
 
 ```toml
 [dependencies]
-smart_mqtt = { pkg = "lin-community/smart-mqtt", version = ">=0.1.1" }
+smart_mqtt = { pkg = "lin-community/smart-mqtt", version = "^0.1.4" }
 ```
 
 Or build the standalone CLI binary:
@@ -93,6 +93,15 @@ pub fun Main() {
 # Dual TCP + TLS 1.3 (MQTTS)
 ./smart-mqtt --listen 127.0.0.1:1883 --tls-listen 0.0.0.0:8883 --cert cert.pem --key key.pem --max-clients 10000 --max-packet-bytes 1048576
 ```
+
+## Benchmarks
+
+Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `lin bench --opt speed --samples 5 --time 200ms .`):
+
+| Benchmark | 0.1.3 | 0.1.4 | Speedup | B/op | allocs/op |
+|---|---:|---:|---:|---:|---:|
+| `BenchTopicTrieMatch10K` | 827.9 ns | **324.4 ns** | **2.55x** | 48 B | 1 |
+| `BenchBrokerBroadcastQoS0_100` | 44.9 us (2.12 GB/s) | **22.6 us (4.23 GB/s)** | **1.99x** | 1.4 KB | 4 |
 
 ## License
 

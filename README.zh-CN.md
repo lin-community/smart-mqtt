@@ -18,7 +18,7 @@
 
 ## 与 Mosquitto 对比
 
-| 维度 | `smart-mqtt` (0.1.1) | Mosquitto |
+| 维度 | `smart-mqtt` (0.1.4) | Mosquitto |
 |---|---|---|
 | 运行时与依赖 | 100% 纯 Lin，静态单二进制 | C + 可选 OpenSSL / libwebsockets |
 | 进程内嵌入 | 原生支持（`Broker.New` + `PublishLocal`） | 需封装 C 库 |
@@ -33,7 +33,7 @@
 
 ```toml
 [dependencies]
-smart_mqtt = { pkg = "lin-community/smart-mqtt", version = ">=0.1.1" }
+smart_mqtt = { pkg = "lin-community/smart-mqtt", version = "^0.1.4" }
 ```
 
 或编译独立 CLI 二进制：
@@ -93,6 +93,15 @@ pub fun Main() {
 # 同时开启 TCP + 原生 TLS 1.3（MQTTS）
 ./smart-mqtt --listen 127.0.0.1:1883 --tls-listen 0.0.0.0:8883 --cert cert.pem --key key.pem --max-clients 10000 --max-packet-bytes 1048576
 ```
+
+## 性能基准
+
+基于 Apple Silicon 实测（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench --opt speed --samples 5 --time 200ms .`）：
+
+| 基准用例 | 0.1.3 | 0.1.4 | 提速 | B/op | allocs/op |
+|---|---:|---:|---:|---:|---:|
+| `BenchTopicTrieMatch10K` | 827.9 ns | **324.4 ns** | **2.55x** | 48 B | 1 |
+| `BenchBrokerBroadcastQoS0_100` | 44.9 us (2.12 GB/s) | **22.6 us (4.23 GB/s)** | **1.99x** | 1.4 KB | 4 |
 
 ## 许可证
 

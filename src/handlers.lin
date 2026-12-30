@@ -9,6 +9,7 @@ struct ConnState {
 	session: smart_socket.Session
 	switcher: smart_socket.SwitchableProtocol[mqtt.Packet]
 	connectedAtMs: I64
+	lastReadMs: atomic.I64
 	connected: atomic.Bool
 	isV5: atomic.Bool
 	suppressWill: atomic.Bool
@@ -135,60 +136,134 @@ fun RoutePublish(
 			out
 		}
 		if targets.Len() > 0 {
-			// Share ONE immutable payload buffer across all N subscribers using smart-socket 0.2.3
-			// `Session.WriteVectoredHeadShared(var head, sharedPayload)` — ZERO per-subscriber payload copy!
-			let sharedPayload = smart_socket.SharedBytes.FromSlice(payload.AsSlice())
 			let pubQosU8 = pubQos.ToU8()
-			var ti: I64 = 0
-			for ti < targets.Len() {
-				let t = targets[ti]
-				let effQos = if pubQosU8 < t.qos { pubQosU8 } else { t.qos }
-				let subIsV5 = (*t.conn).isV5.Load()
-				let subVer: mqtt.ProtocolVersion = if subIsV5 { .V5 } else { .V311 }
-				let subProps: List[mqtt.Property] = if subIsV5 { props } else { [] }
-				if effQos == 0u8 {
-					match SendPublishVectored(
-						(*t.conn).session,
-						false,
-						.AtMostOnce,
-						false,
-						topic,
-						0u16,
-						subProps,
-						sharedPayload,
-						subVer,
-					) {
-						.Ok(_) => {}
-						.Err(e) => match e.kind {
-							.Protocol => {
-								_ = (*rt).encodeErrors.FetchAdd(1)
+			if pubQosU8 == 0u8 && targets.Len() > 1 {
+				// Pure QoS 0 multi-subscriber fan-out: encode ONCE per protocol version into SharedBytes
+				// so each subscriber incurs ZERO header allocations and ZERO payload copies.
+				var v311Shared: ?smart_socket.SharedBytes = .None
+				var v5Shared: ?smart_socket.SharedBytes = .None
+				var ti: I64 = 0
+				for ti < targets.Len() {
+					let t = targets[ti]
+					let subIsV5 = (*t.conn).isV5.Load()
+					let sharedOpt: ?smart_socket.SharedBytes = if subIsV5 {
+						match v5Shared {
+							.Some(s) => .Some(s)
+							.None => match EncodeMqttPacket(
+								.Publish(mqtt.PublishPacket{
+									dup: false
+									qos: .AtMostOnce
+									retain: false
+									topic: topic
+									packetId: 0u16
+									payload: payload
+									properties: props
+								}),
+								.V5,
+							) {
+								.Ok(bytes) => {
+									var owned = bytes
+									let s = smart_socket.SharedBytes.FromOwned(var owned)
+									v5Shared = .Some(s)
+									.Some(s)
+								}
+								.Err(_) => {
+									_ = (*rt).encodeErrors.FetchAdd(1)
+									.None
+								}
 							}
-							_ => {}
+						}
+					} else {
+						match v311Shared {
+							.Some(s) => .Some(s)
+							.None => match EncodeMqttPacket(
+								.Publish(mqtt.PublishPacket{
+									dup: false
+									qos: .AtMostOnce
+									retain: false
+									topic: topic
+									packetId: 0u16
+									payload: payload
+									properties: []
+								}),
+								.V311,
+							) {
+								.Ok(bytes) => {
+									var owned = bytes
+									let s = smart_socket.SharedBytes.FromOwned(var owned)
+									v311Shared = .Some(s)
+									.Some(s)
+								}
+								.Err(_) => {
+									_ = (*rt).encodeErrors.FetchAdd(1)
+									.None
+								}
+							}
 						}
 					}
-				} else {
-					let pktId = (*t.conn).NextPacketId()
-					match SendPublishVectored(
-						(*t.conn).session,
-						false,
-						.AtLeastOnce,
-						false,
-						topic,
-						pktId,
-						subProps,
-						sharedPayload,
-						subVer,
-					) {
-						.Ok(_) => {}
-						.Err(e) => match e.kind {
-							.Protocol => {
-								_ = (*rt).encodeErrors.FetchAdd(1)
-							}
-							_ => {}
+					match sharedOpt {
+						.Some(s) => {
+							_ = (*t.conn).session.WriteShared(s)
 						}
+						.None => {}
 					}
+					ti += 1
 				}
-				ti += 1
+			} else {
+				// Share ONE immutable payload buffer across all N subscribers using smart-socket
+				// `Session.WriteVectoredHeadShared(var head, sharedPayload)` — ZERO per-subscriber payload copy!
+				let sharedPayload = smart_socket.SharedBytes.FromSlice(payload.AsSlice())
+				var ti: I64 = 0
+				for ti < targets.Len() {
+					let t = targets[ti]
+					let effQos = if pubQosU8 < t.qos { pubQosU8 } else { t.qos }
+					let subIsV5 = (*t.conn).isV5.Load()
+					let subVer: mqtt.ProtocolVersion = if subIsV5 { .V5 } else { .V311 }
+					let subProps: List[mqtt.Property] = if subIsV5 { props } else { [] }
+					if effQos == 0u8 {
+						match SendPublishVectored(
+							(*t.conn).session,
+							false,
+							.AtMostOnce,
+							false,
+							topic,
+							0u16,
+							subProps,
+							sharedPayload,
+							subVer,
+						) {
+							.Ok(_) => {}
+							.Err(e) => match e.kind {
+								.Protocol => {
+									_ = (*rt).encodeErrors.FetchAdd(1)
+								}
+								_ => {}
+							}
+						}
+					} else {
+						let pktId = (*t.conn).NextPacketId()
+						match SendPublishVectored(
+							(*t.conn).session,
+							false,
+							.AtLeastOnce,
+							false,
+							topic,
+							pktId,
+							subProps,
+							sharedPayload,
+							subVer,
+						) {
+							.Ok(_) => {}
+							.Err(e) => match e.kind {
+								.Protocol => {
+									_ = (*rt).encodeErrors.FetchAdd(1)
+								}
+								_ => {}
+							}
+						}
+					}
+					ti += 1
+				}
 			}
 		}
 	}
@@ -678,7 +753,7 @@ fun RunKeepAliveReaper(rt: ^BrokerRuntime) {
 					}
 				} else {
 					let timeoutMs = (*c).keepAliveTimeoutMs.Load()
-					if timeoutMs > 0 && now - (*c).session.LastReadMs() > timeoutMs {
+					if timeoutMs > 0 && now - (*c).lastReadMs.Load() > timeoutMs {
 						(*c).session.Close(true)
 					}
 				}

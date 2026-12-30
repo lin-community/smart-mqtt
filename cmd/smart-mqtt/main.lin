@@ -8,7 +8,7 @@ import std.os
 import std.tls
 
 fun Usage() -> String {
-	"smart-mqtt 0.1.3 - Pure-Lin lightweight MQTT 3.1.1 / 5.0 broker\n" +
+	"smart-mqtt 0.1.4 - Pure-Lin lightweight MQTT 3.1.1 / 5.0 broker\n" +
 		"usage: smart-mqtt [options]\n" +
 		"  --listen <addr>             TCP listen address (default: 127.0.0.1:1883)\n" +
 		"  --tls-listen <addr>         Optional TLS 1.3 listen address (e.g. :8883)\n" +
@@ -51,7 +51,7 @@ pub fun Main() {
 		return
 	}
 	if cfg.showVersion {
-		os.WriteStdout("smart-mqtt 0.1.3\n")
+		os.WriteStdout("smart-mqtt 0.1.4\n")
 		return
 	}
 

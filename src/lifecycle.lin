@@ -29,7 +29,7 @@ fun TrimAsciiMem(raw: String) -> String {
 	if start == 0 && end == b.Len() {
 		raw
 	} else {
-		String.FromBytes(b[start..end])
+		raw.Slice(start, end)
 	}
 }
 
@@ -69,11 +69,7 @@ pub fun ParseMemoryLimitBytes(raw: String) -> I64 ! BrokerError {
 	for i < n && (bytes[i] == b' ' || bytes[i] == b'\t') {
 		i += 1
 	}
-	let suffix = if i < n {
-		String.FromBytes(bytes[i..n])
-	} else {
-		""
-	}
+	let suffix = if i < n { lower.Slice(i, n) } else { "" }
 	let mult: I64 = if suffix.Len() == 0 || suffix == "b" {
 		1
 	} else if suffix == "k" || suffix == "kb" || suffix == "kib" {

@@ -95,8 +95,8 @@ pub fun ParseListenAddr(addr: String) -> struct(String, U16) ! BrokerError {
 		if closeIdx <= 1 || closeIdx + 2 >= n || addr.ByteAt(closeIdx + 1) != b':' {
 			return .Err(BrokerError.InvalidConfig("invalid bracketed listenAddr: " + addr))
 		}
-		host = String.FromBytes(addr.Bytes()[1..closeIdx])
-		portStr = String.FromBytes(addr.Bytes()[closeIdx + 2..n])
+		host = addr.Slice(1, closeIdx)
+		portStr = addr.Slice(closeIdx + 2, n)
 	} else {
 		var lastColon: I64 = -1
 		var i: I64 = 0
@@ -112,9 +112,9 @@ pub fun ParseListenAddr(addr: String) -> struct(String, U16) ! BrokerError {
 		host = if lastColon == 0 {
 			"0.0.0.0"
 		} else {
-			String.FromBytes(addr.Bytes()[0..lastColon])
+			addr.Slice(0, lastColon)
 		}
-		portStr = String.FromBytes(addr.Bytes()[lastColon + 1..n])
+		portStr = addr.Slice(lastColon + 1, n)
 	}
 	var portVal: I64 = 0
 	var pi: I64 = 0
@@ -190,7 +190,7 @@ fun ConstantTimeBytesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
 
 /// Builds a Fail-Closed `AuthHook` backed by a snapshot of `users` using constant-time password comparison.
 pub fun StaticUsersAuth(users: Map[String, String]) -> AuthHook {
-	let snapshot = Map[String, String].New()
+	let snapshot = Map[String, String].WithCapacity(users.Len())
 	for u, p in users {
 		snapshot.Set(u, p)
 	}
