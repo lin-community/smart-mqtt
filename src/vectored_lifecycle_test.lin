@@ -4,6 +4,7 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import core.atomic
 import mqtt
 import std.testing
 
@@ -113,4 +114,16 @@ pub fun TestMemoryLimitParsingAndCliValidation(t: ^testing.Test) {
 	let cliOk = t.AssertOk(ParseCliArgs(["smart-mqtt", "--listen", "127.0.0.1:0", "--allow-anonymous", "--memory-limit=512MiB"]))
 	t.Equal(cliOk.memoryLimit, "512MiB")
 	t.Assert(ParseCliArgs(["smart-mqtt", "--allow-anonymous", "--memory-limit", "99ZB"]).IsErr())
+}
+
+@Test
+pub fun TestSignalShutdownGuardManualCloseIdempotent(t: ^testing.Test) {
+	let fired = box atomic.Bool.New(false)
+	let guard = InstallSignalShutdown((_sigName: String) => { (*fired).Store(true) })
+	if SupportsOsSignals() {
+		t.Assert(guard.IsActive())
+	}
+	guard.Close()
+	guard.Close()
+	t.Assert(!(*fired).Load())
 }

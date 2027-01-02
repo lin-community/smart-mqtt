@@ -171,7 +171,7 @@ def Broker {
 			messagesPublished: atomic.I64.New(0)
 			encodeErrors: atomic.I64.New(0)
 			stopping: atomic.Bool.New(false)
-			stopCh: Channel[Bool].New(1)
+			stopMu: Mutex[Bool].New(false)
 			wg: sync.WaitGroup.New()
 			memoryLimitReport: memRep
 		}
@@ -185,7 +185,10 @@ def Broker {
 		let sockOpts = smart_socket.ServerOptions{
 			readBufferBytes: readChunk
 			maxReadBufferBytes: maxBuf
+			writeQueueCap: 256
+			writeBatchMaxBytes: 65_536
 			maxSessions: self.opts.maxClients
+			backpressure: .CloseSession
 			tlsServer: self.opts.tlsServer
 		}
 		let baseProto = MqttProtocol(.V311, self.opts.maxPacketBytes)
@@ -323,8 +326,16 @@ def Broker {
 	pub fun Shutdown(self) {
 		match self.rt {
 			.Some(r) => {
-				if (*r).stopping.CompareExchange(false, true) {
-					_ = (*r).stopCh.TrySend(true)
+				let shouldStop = (*r).stopMu.With { stopped =>
+					if *stopped {
+						false
+					} else {
+						*stopped = true
+						(*r).stopping.Store(true)
+						true
+					}
+				}
+				if shouldStop {
 					let active = (*r).connsBySid.With { m =>
 						let out = List[^ConnState].WithCapacity((*m).Len())
 						for _, c in *m {

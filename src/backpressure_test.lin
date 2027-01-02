@@ -1,0 +1,111 @@
+//! Backpressure and session queue bound tests verifying fail-closed slow-subscriber eviction.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import mqtt
+import std.net
+import std.testing
+import std.time
+
+fun ReadExactPacket(var raw: net.TcpStream, var dec: mqtt.Decoder) -> mqtt.Packet ! mqtt.MqttError {
+	for true {
+		if let .Some(pkt) = try dec.DecodeNext() {
+			return .Ok(pkt)
+		}
+		let buf: List[U8] = []
+		match raw.Read(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 {
+					return .Err(mqtt.MqttError.Incomplete("EOF"))
+				}
+				dec.Feed(buf)
+			}
+			.Err(e) => return .Err(mqtt.MqttError.Io(e.ToString()))
+		}
+	}
+	.Err(mqtt.MqttError.Incomplete("EOF"))
+}
+
+@Test
+fun TestSlowSubscriberBackpressureClosesCleanly(t: ^testing.Test) {
+	var broker = t.AssertOk(StartTestBroker(BrokerOptions{ listenAddr: "127.0.0.1:0"; maxClients: 16; maxPacketBytes: 65_536 }))
+	defer {
+		broker.Stop()
+	}
+	let port = broker.BoundPort()
+
+	// Healthy subscriber on an independent topic must never stall or drop.
+	var healthy = t.AssertOk(ConnectClient(port, "bp-healthy", .V311, 2_000))
+	defer {
+		healthy.Close()
+	}
+	t.Equal(t.AssertOk(healthy.Subscribe("bp/health", .AtMostOnce)), 0u8)
+
+	// Slow raw TCP subscriber connects and subscribes to "bp/slow", then stops reading completely.
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + port.ToString()))
+	var slowRaw = t.AssertOk(net.TcpStream.Connect(addr))
+	slowRaw.SetReadTimeout(time.Duration.FromMillis(2_000))
+	defer {
+		slowRaw.Close()
+	}
+
+	var dec = mqtt.Decoder.New(.V311)
+	let cWire = t.AssertOk(mqtt.EncodePacket(.Connect(mqtt.ConnectPacket.New("bp-slow")), .V311))
+	_ = t.AssertOk(slowRaw.Write(cWire.AsSlice()))
+	match t.AssertOk(ReadExactPacket(var slowRaw, var dec)) {
+		.ConnAck(ca) => t.Equal(ca.returnCode, 0u8)
+		_ => t.Fail("expected CONNACK for slow subscriber")
+	}
+	let sWire = t.AssertOk(mqtt.EncodePacket(
+		.Subscribe(mqtt.SubscribePacket{
+			packetId: 1u16
+			topics: [mqtt.TopicFilter.New("bp/slow", .AtMostOnce)]
+			properties: []
+		}),
+		.V311,
+	))
+	_ = t.AssertOk(slowRaw.Write(sWire.AsSlice()))
+	match t.AssertOk(ReadExactPacket(var slowRaw, var dec)) {
+		.SubAck(sa) => t.Equal(sa.returnCodes[0], 0u8)
+		_ => t.Fail("expected SUBACK for slow subscriber")
+	}
+
+	t.Equal(broker.Stats().activeClients, 2)
+
+	// Blast 16 KiB frames to the stalled subscriber until backpressure (.CloseSession) evicts it.
+	let burstPayload = List[U8].WithCapacity(16_384)
+	var bi: I64 = 0
+	for bi < 16_384 {
+		burstPayload.Push((bi & 0xFF) as U8)
+		bi += 1
+	}
+
+	let t0 = time.Instant.Now()
+	var sent: I64 = 0
+	for sent < 1_000 && broker.Stats().activeClients > 1 {
+		_ = t.AssertOk(broker.PublishLocal("bp/slow", burstPayload, false))
+		sent += 1
+	}
+	var waitedMs: I64 = 0
+	for broker.Stats().activeClients > 1 && waitedMs < 2_000 {
+		time.SleepMillis(10)
+		waitedMs += 10
+	}
+	let elapsedMs = t0.Elapsed().AsMillis()
+	t.Assert(elapsedMs < 3_000, "backpressure eviction stalled: " + elapsedMs.ToString() + "ms")
+	t.Equal(broker.Stats().activeClients, 1)
+
+	// Healthy subscriber remains unaffected and receives live publishes.
+	_ = t.AssertOk(broker.PublishLocal("bp/health", mqtt.StringToBytes("still-alive"), false))
+	let okMsg = t.AssertOk(healthy.NextMessage())
+	t.Equal(okMsg.topic, "bp/health")
+	t.Equal(okMsg.PayloadString(), "still-alive")
+
+	_ = t.AssertOk(healthy.Disconnect())
+	var cleanMs: I64 = 0
+	for broker.ActiveTrieNodes() > 0 && cleanMs < 1_000 {
+		time.SleepMillis(10)
+		cleanMs += 10
+	}
+	t.Equal(broker.ActiveTrieNodes(), 0)
+}

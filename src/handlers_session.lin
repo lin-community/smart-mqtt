@@ -1,0 +1,324 @@
+//! MQTT `CONNECT`, `SUBSCRIBE`, and `UNSUBSCRIBE` session state machine handlers.
+
+import mqtt
+import smart_socket
+
+fun ValidateWillMessage(
+	rt: ^BrokerRuntime,
+	session: smart_socket.Session,
+	willOpt: ?mqtt.WillMessage,
+	ver: mqtt.ProtocolVersion,
+	isV5: Bool,
+) -> Bool {
+	let w = match willOpt {
+		.Some(msg) => msg
+		.None => return true
+	}
+	let errCode = if isV5 {
+		CONNACK_V5_NOT_AUTHORIZED
+	} else {
+		CONNACK_V311_NOT_AUTHORIZED
+	}
+	if w.payload.Len() > (*rt).opts.maxPacketBytes {
+		SendConnAckAndClose(rt, session, errCode, ver)
+		return false
+	}
+	match ValidateTopicName(w.topic, (*rt).opts.maxTopicBytes, (*rt).opts.maxTopicLevels) {
+		.Ok(_) => true
+		.Err(_) => {
+			SendConnAckAndClose(rt, session, errCode, ver)
+			false
+		}
+	}
+}
+
+fun AuthenticateConnect(
+	rt: ^BrokerRuntime,
+	session: smart_socket.Session,
+	cid: String,
+	c: mqtt.ConnectPacket,
+	ver: mqtt.ProtocolVersion,
+	isV5: Bool,
+) -> Bool {
+	// Execute AuthHook outside all internal locks (Fail-Closed when configured).
+	match (*rt).authHook {
+		.Some(hook) => {
+			if !hook(cid, c.username, c.password) {
+				let code = if isV5 {
+					CONNACK_V5_BAD_CREDENTIALS
+				} else {
+					CONNACK_V311_BAD_CREDENTIALS
+				}
+				SendConnAckAndClose(rt, session, code, ver)
+				return false
+			}
+			true
+		}
+		.None => {
+			if !(*rt).opts.allowAnonymous {
+				let code = if isV5 {
+					CONNACK_V5_NOT_AUTHORIZED
+				} else {
+					CONNACK_V311_NOT_AUTHORIZED
+				}
+				SendConnAckAndClose(rt, session, code, ver)
+				return false
+			}
+			true
+		}
+	}
+}
+
+fun TakeoverClientId(rt: ^BrokerRuntime, conn: ^ConnState, cid: String) {
+	let sid = (*conn).session.Id()
+	// MQTT-3.1.4-2: suppress old connection's Will before closing on ClientId takeover.
+	let kicked: ?^ConnState = (*rt).clientsById.With { m =>
+		let prev = (*m).Get(cid)
+		if let .Some(oldConn) = prev {
+			if (*oldConn).session.Id() != sid {
+				(*oldConn).suppressWill.Store(true)
+			}
+		}
+		(*m).Set(cid, conn)
+		prev
+	}
+	if let .Some(oldConn) = kicked {
+		if (*oldConn).session.Id() != sid {
+			(*rt).trie.RemoveClient((*oldConn).session.Id())
+			(*oldConn).session.Close(true)
+		}
+	}
+}
+
+fun HandleConnect(rt: ^BrokerRuntime, conn: ^ConnState, c: mqtt.ConnectPacket) {
+	let session = (*conn).session
+	if (*conn).connected.Load() {
+		session.Close(true)
+		return
+	}
+	let ver = c.protocol
+	let isV5 = ver.IsV5()
+	if isV5 {
+		(*conn).isV5.Store(true)
+		(*conn).switcher.Switch(MqttProtocol(.V5, (*rt).opts.maxPacketBytes))
+	}
+
+	let invalidIdCode = if isV5 {
+		CONNACK_V5_CLIENT_ID_INVALID
+	} else {
+		CONNACK_V311_ID_REJECTED
+	}
+	var cid = c.clientId
+	var assignedId = false
+	if cid.Len() > MAX_CLIENT_ID_BYTES || HasNulByte(cid) {
+		SendConnAckAndClose(rt, session, invalidIdCode, ver)
+		return
+	}
+	if cid.Len() == 0 {
+		if !c.cleanSession {
+			SendConnAckAndClose(rt, session, invalidIdCode, ver)
+			return
+		}
+		cid = "smqtt-" + session.Id().ToString()
+		assignedId = true
+	}
+
+	if !ValidateWillMessage(rt, session, c.will, ver, isV5) {
+		return
+	}
+	if !AuthenticateConnect(rt, session, cid, c, ver, isV5) {
+		return
+	}
+
+	let kaSec = c.keepAlive as I64
+	let timeoutMs = if kaSec > 0 {
+		kaSec * 1_500
+	} else if (*rt).opts.defaultKeepAliveSec > 0 {
+		(*rt).opts.defaultKeepAliveSec * 1_000
+	} else {
+		0
+	}
+	(*conn).keepAliveTimeoutMs.Store(timeoutMs)
+	(*conn).clientId.Set(cid)
+	(*conn).username.Set(c.username)
+	(*conn).will.Set(c.will)
+	(*conn).connected.Store(true)
+
+	TakeoverClientId(rt, conn, cid)
+
+	let caProps: List[mqtt.Property] = if isV5 && assignedId {
+		[.Utf8String(mqtt.PROP_ASSIGNED_CLIENT_IDENTIFIER, cid)]
+	} else {
+		[]
+	}
+	SendPacket(
+		rt,
+		session,
+		.ConnAck(mqtt.ConnAckPacket{
+			sessionPresent: false
+			returnCode: if isV5 {
+				CONNACK_V5_SUCCESS
+			} else {
+				CONNACK_V311_ACCEPTED
+			}
+			properties: caProps
+		}),
+		ver,
+	)
+
+	if let .Some(cb) = (*rt).onConnect {
+		cb((*conn).Info())
+	}
+}
+
+fun ProcessSubscribeFilter(
+	rt: ^BrokerRuntime,
+	sid: I64,
+	cid: String,
+	user: ?String,
+	tf: mqtt.TopicFilter,
+	isV5: Bool,
+	grantedFilters: List[SubscribedFilter],
+) -> U8 {
+	match ValidateTopicFilter(tf.filter, (*rt).opts.maxTopicBytes, (*rt).opts.maxTopicLevels) {
+		.Ok(_) => {}
+		.Err(_) => {
+			return if isV5 {
+				SUBACK_V5_TOPIC_FILTER_INVALID
+			} else {
+				SUBACK_V311_FAILURE
+			}
+		}
+	}
+	if let .Some(hook) = (*rt).aclHook {
+		if !hook(cid, user, tf.filter, false) {
+			return if isV5 {
+				SUBACK_V5_NOT_AUTHORIZED
+			} else {
+				SUBACK_V311_FAILURE
+			}
+		}
+	}
+	let rawQos = tf.qos.ToU8()
+	let grantedQos = if rawQos as I64 > 1 { 1u8 } else { rawQos }
+	match (*rt).trie.Subscribe(sid, tf.filter, grantedQos, (*rt).opts.maxSubscriptionsPerClient) {
+		.Ok(_) => {
+			grantedFilters.Push(SubscribedFilter{ filter: tf.filter; qos: grantedQos })
+			grantedQos
+		}
+		.Err(_) => if isV5 {
+			SUBACK_V5_NOT_AUTHORIZED
+		} else {
+			SUBACK_V311_FAILURE
+		}
+	}
+}
+
+fun DeliverRetainedForFilter(
+	rt: ^BrokerRuntime,
+	conn: ^ConnState,
+	gf: SubscribedFilter,
+	ver: mqtt.ProtocolVersion,
+	isV5: Bool,
+) {
+	let session = (*conn).session
+	let retained = (*rt).retain.MatchFilter(gf.filter)
+	var ri: I64 = 0
+	for ri < retained.Len() {
+		if session.IsClosed() {
+			return
+		}
+		let msg = retained[ri]
+		let pubQos = msg.qos.ToU8()
+		let effQos = if pubQos < gf.qos { pubQos } else { gf.qos }
+		let pktId = if effQos > 0u8 {
+			(*conn).NextPacketId()
+		} else {
+			0u16
+		}
+		let qosEnum: mqtt.QoS = if effQos > 0u8 {
+			.AtLeastOnce
+		} else {
+			.AtMostOnce
+		}
+		let props: List[mqtt.Property] = if isV5 { msg.properties } else { [] }
+		let sharedRetainPayload = smart_socket.SharedBytes.FromSlice(msg.payload.AsSlice())
+		_ = SendPublishVectored(session, false, qosEnum, true, msg.topic, pktId, props, sharedRetainPayload, ver)
+		ri += 1
+	}
+}
+
+fun HandleSubscribe(rt: ^BrokerRuntime, conn: ^ConnState, sub: mqtt.SubscribePacket) {
+	let session = (*conn).session
+	if sub.packetId == 0u16 || sub.topics.Len() == 0 {
+		session.Close(true)
+		return
+	}
+	if sub.topics.Len() > (*rt).opts.maxSubscriptionsPerClient {
+		session.Close(true)
+		return
+	}
+	let sid = session.Id()
+	let ver = (*conn).Protocol()
+	let isV5 = ver.IsV5()
+	let cid = (*conn).clientId.Get()
+	let user = (*conn).username.Get()
+	let codes = List[U8].WithCapacity(sub.topics.Len())
+	let grantedFilters = List[SubscribedFilter].WithCapacity(sub.topics.Len())
+
+	var i: I64 = 0
+	for i < sub.topics.Len() {
+		codes.Push(ProcessSubscribeFilter(rt, sid, cid, user, sub.topics[i], isV5, grantedFilters))
+		i += 1
+	}
+
+	SendPacket(
+		rt,
+		session,
+		.SubAck(mqtt.SubAckPacket{ packetId: sub.packetId; returnCodes: codes; properties: [] }),
+		ver,
+	)
+
+	var fi: I64 = 0
+	for fi < grantedFilters.Len() {
+		if session.IsClosed() {
+			return
+		}
+		DeliverRetainedForFilter(rt, conn, grantedFilters[fi], ver, isV5)
+		fi += 1
+	}
+}
+
+fun HandleUnsubscribe(rt: ^BrokerRuntime, conn: ^ConnState, unsub: mqtt.UnsubscribePacket) {
+	let session = (*conn).session
+	if unsub.packetId == 0u16 || unsub.topics.Len() == 0 {
+		session.Close(true)
+		return
+	}
+	if unsub.topics.Len() > (*rt).opts.maxSubscriptionsPerClient {
+		session.Close(true)
+		return
+	}
+	let sid = session.Id()
+	let ver = (*conn).Protocol()
+	let isV5 = ver.IsV5()
+	let codes: List[U8] = if isV5 {
+		List[U8].WithCapacity(unsub.topics.Len())
+	} else {
+		[]
+	}
+	var i: I64 = 0
+	for i < unsub.topics.Len() {
+		let removed = (*rt).trie.Unsubscribe(sid, unsub.topics[i])
+		if isV5 {
+			codes.Push(if removed { 0x00u8 } else { 0x11u8 })
+		}
+		i += 1
+	}
+	SendPacket(
+		rt,
+		session,
+		.UnsubAck(mqtt.UnsubAckPacket{ packetId: unsub.packetId; reasonCodes: codes; properties: [] }),
+		ver,
+	)
+}

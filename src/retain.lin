@@ -92,6 +92,9 @@ def RetainStore {
 	/// Returns snapshots of all retained messages matching `filter` (with `$SYS` isolation).
 	pub fun MatchFilter(self, filter: String) -> List[RetainedMessage] {
 		self.state.With { st =>
+			if (*st).entries.Len() == 0 {
+				return []
+			}
 			let out = List[RetainedMessage].New()
 			for topic, msg in (*st).entries {
 				if TopicMatchesFilter(topic, filter) {

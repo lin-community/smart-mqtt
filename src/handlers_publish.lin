@@ -1,0 +1,284 @@
+//! Inbound MQTT `PUBLISH` handling and zero-copy `SharedBytes` / vectored fan-out routing.
+
+import mqtt
+import smart_socket
+
+@Cold
+fun RecordProtocolError(rt: ^BrokerRuntime, err: BrokerError) {
+	if err.kind == .Protocol {
+		_ = (*rt).encodeErrors.FetchAdd(1)
+	}
+}
+
+fun EncodeQoS0Shared(
+	rt: ^BrokerRuntime,
+	topic: String,
+	payload: List[U8],
+	props: List[mqtt.Property],
+	ver: mqtt.ProtocolVersion,
+) -> ?smart_socket.SharedBytes {
+	let encProps: List[mqtt.Property] = if ver.IsV5() { props } else { [] }
+	match EncodeMqttPacket(
+		.Publish(mqtt.PublishPacket{
+			dup: false
+			qos: .AtMostOnce
+			retain: false
+			topic: topic
+			packetId: 0u16
+			payload: payload
+			properties: encProps
+		}),
+		ver,
+	) {
+		.Ok(bytes) => {
+			var owned = bytes
+			.Some(smart_socket.SharedBytes.FromOwned(var owned))
+		}
+		.Err(_) => {
+			_ = (*rt).encodeErrors.FetchAdd(1)
+			.None
+		}
+	}
+}
+
+fun CollectMatchedTargets(rt: ^BrokerRuntime, matches: List[SubscriberEntry]) -> List[MatchedTarget] {
+	(*rt).connsBySid.With { m =>
+		let out = List[MatchedTarget].WithCapacity(matches.Len())
+		var i: I64 = 0
+		for i < matches.Len() {
+			if let .Some(c) = (*m).Get(matches[i].sessionId) {
+				out.Push(MatchedTarget{ conn: c; qos: matches[i].qos })
+			}
+			i += 1
+		}
+		out
+	}
+}
+
+fun SendQoS0Single(rt: ^BrokerRuntime, conn: ^ConnState, topic: String, payload: List[U8], props: List[mqtt.Property]) {
+	let session = (*conn).session
+	if session.IsClosed() {
+		return
+	}
+	let isV5 = (*conn).isV5.Load()
+	let ver: mqtt.ProtocolVersion = if isV5 { .V5 } else { .V311 }
+	let subProps: List[mqtt.Property] = if isV5 { props } else { [] }
+	match EncodeMqttPacket(
+		.Publish(mqtt.PublishPacket{
+			dup: false
+			qos: .AtMostOnce
+			retain: false
+			topic: topic
+			packetId: 0u16
+			payload: payload
+			properties: subProps
+		}),
+		ver,
+	) {
+		.Ok(bytes) => {
+			var owned = bytes
+			_ = session.WriteOwned(var owned)
+		}
+		.Err(_) => {
+			_ = (*rt).encodeErrors.FetchAdd(1)
+		}
+	}
+}
+
+fun FanOutQoS0Shared(
+	rt: ^BrokerRuntime,
+	targets: List[MatchedTarget],
+	topic: String,
+	payload: List[U8],
+	props: List[mqtt.Property],
+) {
+	// Pure QoS 0 multi-subscriber fan-out: encode ONCE per protocol version into SharedBytes
+	// so each subscriber incurs ZERO header allocations and ZERO payload copies.
+	var v311Shared: ?smart_socket.SharedBytes = .None
+	var v5Shared: ?smart_socket.SharedBytes = .None
+	var ti: I64 = 0
+	for ti < targets.Len() {
+		let t = targets[ti]
+		ti += 1
+		if (*t.conn).session.IsClosed() {
+			continue
+		}
+		let subIsV5 = (*t.conn).isV5.Load()
+		let sharedOpt = if subIsV5 {
+			match v5Shared {
+				.Some(s) => .Some(s)
+				.None => {
+					let enc = EncodeQoS0Shared(rt, topic, payload, props, .V5)
+					v5Shared = enc
+					enc
+				}
+			}
+		} else {
+			match v311Shared {
+				.Some(s) => .Some(s)
+				.None => {
+					let enc = EncodeQoS0Shared(rt, topic, payload, props, .V311)
+					v311Shared = enc
+					enc
+				}
+			}
+		}
+		if let .Some(s) = sharedOpt {
+			_ = (*t.conn).session.WriteShared(s)
+		}
+	}
+}
+
+fun FanOutVectored(
+	rt: ^BrokerRuntime,
+	targets: List[MatchedTarget],
+	topic: String,
+	payload: List[U8],
+	pubQosU8: U8,
+	props: List[mqtt.Property],
+) {
+	// Share ONE immutable payload buffer across all N subscribers via WriteVectoredHeadShared
+	// so distinct packetId / QoS / protocol versions incur ZERO per-subscriber payload copies.
+	let sharedPayload = smart_socket.SharedBytes.FromSlice(payload.AsSlice())
+	var ti: I64 = 0
+	for ti < targets.Len() {
+		let t = targets[ti]
+		ti += 1
+		if (*t.conn).session.IsClosed() {
+			continue
+		}
+		let effQos = if pubQosU8 < t.qos { pubQosU8 } else { t.qos }
+		let subIsV5 = (*t.conn).isV5.Load()
+		let subVer: mqtt.ProtocolVersion = if subIsV5 { .V5 } else { .V311 }
+		let subProps: List[mqtt.Property] = if subIsV5 { props } else { [] }
+		let qosEnum: mqtt.QoS = if effQos == 0u8 {
+			.AtMostOnce
+		} else {
+			.AtLeastOnce
+		}
+		let pktId = if effQos == 0u8 {
+			0u16
+		} else {
+			(*t.conn).NextPacketId()
+		}
+		match SendPublishVectored((*t.conn).session, false, qosEnum, false, topic, pktId, subProps, sharedPayload, subVer) {
+			.Ok(_) => {}
+			.Err(e) => RecordProtocolError(rt, e)
+		}
+	}
+}
+
+fun RoutePublish(
+	rt: ^BrokerRuntime,
+	topic: String,
+	payload: List[U8],
+	pubQos: mqtt.QoS,
+	retain: Bool,
+	props: List[mqtt.Property],
+) {
+	if retain {
+		_ = (*rt).retain.Set(topic, payload, pubQos, props)
+	}
+	let matches = (*rt).trie.Match(topic)
+	if matches.Len() == 0 {
+		_ = (*rt).messagesPublished.FetchAdd(1)
+		return
+	}
+	let targets = CollectMatchedTargets(rt, matches)
+	if targets.Len() == 0 {
+		_ = (*rt).messagesPublished.FetchAdd(1)
+		return
+	}
+	let pubQosU8 = pubQos.ToU8()
+	if pubQosU8 == 0u8 {
+		if targets.Len() == 1 {
+			SendQoS0Single(rt, targets[0].conn, topic, payload, props)
+		} else {
+			FanOutQoS0Shared(rt, targets, topic, payload, props)
+		}
+	} else {
+		FanOutVectored(rt, targets, topic, payload, pubQosU8, props)
+	}
+	_ = (*rt).messagesPublished.FetchAdd(1)
+}
+
+@Cold
+fun RejectUnauthorizedPublish(
+	rt: ^BrokerRuntime,
+	session: smart_socket.Session,
+	pubPkt: mqtt.PublishPacket,
+	ver: mqtt.ProtocolVersion,
+	isV5: Bool,
+) {
+	match pubPkt.qos {
+		.AtLeastOnce => {
+			if isV5 {
+				SendPacket(
+					rt,
+					session,
+					.PubAck(mqtt.PubAckPacket{
+						packetId: pubPkt.packetId
+						reasonCode: PUBACK_V5_NOT_AUTHORIZED
+						properties: []
+					}),
+					ver,
+				)
+			} else {
+				session.Close(true)
+			}
+		}
+		.AtMostOnce => {}
+	}
+}
+
+fun HandlePublish(rt: ^BrokerRuntime, conn: ^ConnState, pubPkt: mqtt.PublishPacket) {
+	let session = (*conn).session
+	let sid = session.Id()
+	let ver = (*conn).Protocol()
+	let isV5 = ver.IsV5()
+
+	match pubPkt.qos {
+		.AtLeastOnce => {
+			if pubPkt.packetId == 0u16 {
+				session.Close(true)
+				return
+			}
+		}
+		.AtMostOnce => {}
+	}
+	if let .Some(rl) = (*rt).rateLimiter {
+		if !rl.AllowMessage(sid) {
+			return
+		}
+	}
+	match ValidateTopicName(pubPkt.topic, (*rt).opts.maxTopicBytes, (*rt).opts.maxTopicLevels) {
+		.Ok(_) => {}
+		.Err(_) => {
+			session.Close(true)
+			return
+		}
+	}
+	if let .Some(hook) = (*rt).aclHook {
+		let cid = (*conn).clientId.Get()
+		let user = (*conn).username.Get()
+		if !hook(cid, user, pubPkt.topic, true) {
+			RejectUnauthorizedPublish(rt, session, pubPkt, ver, isV5)
+			return
+		}
+	}
+	match pubPkt.qos {
+		.AtLeastOnce => {
+			SendPacket(
+				rt,
+				session,
+				.PubAck(mqtt.PubAckPacket{ packetId: pubPkt.packetId; reasonCode: 0x00u8; properties: [] }),
+				ver,
+			)
+		}
+		.AtMostOnce => {}
+	}
+	if let .Some(cb) = (*rt).onPublish {
+		cb((*conn).Info(), pubPkt)
+	}
+	RoutePublish(rt, pubPkt.topic, pubPkt.payload, pubPkt.qos, pubPkt.retain, pubPkt.properties)
+}

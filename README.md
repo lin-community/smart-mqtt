@@ -11,14 +11,14 @@ Pure-Lin, zero-FFI, single-binary lightweight **MQTT 3.1.1 / 5.0 Broker** (Mosqu
 - **OASIS MQTT 3.1.1 & 5.0 Core Subset**: `CONNECT`/`CONNACK`, `PUBLISH` (QoS 0 & QoS 1), `PUBACK`, `SUBSCRIBE`/`SUBACK`, `UNSUBSCRIBE`/`UNSUBACK`, `PINGREQ`/`PINGRESP`, `DISCONNECT`, with version-aware return/reason codes.
 - **Zero-Loss V311 -> V5 Upgrade**: Per-connection `SwitchableProtocol[mqtt.Packet]` handles sticky `CONNECT(V5)+SUBSCRIBE(V5)` TCP segments without dropping a single byte.
 - **Zero-Copy QoS 0 Fan-Out**: Encodes each QoS 0 broadcast **once per protocol version** into immutable `smart_socket.SharedBytes` and fans out via `Session.WriteShared`.
-- **Fail-Closed Security & Limits**: Pre-allocation Variable Byte Integer `maxPacketBytes` check, `maxClients`, `maxTopicBytes`, `maxTopicLevels`, `maxSubscriptionsPerClient`, bounded `RetainStore`, constant-time `StaticUsersAuth`, `AclHook`, `KeepAlive` timeout reaper, and optional `RateLimiterPlugin`.
+- **Fail-Closed Security & Limits**: Pre-allocation Variable Byte Integer `maxPacketBytes` check, `maxClients`, `maxTopicBytes`, `maxTopicLevels`, `maxSubscriptionsPerClient`, bounded `RetainStore`, bounded per-session write queues with `.CloseSession` fail-closed backpressure, constant-time `StaticUsersAuth`, `AclHook`, `KeepAlive` timeout reaper, and optional `RateLimiterPlugin`.
 - **Native TLS 1.3 & Custom Transports**: Built-in `std.tls` (`BrokerOptions.tlsServer`) plus pluggable `WithTransportAdapter` (e.g., TLCP or mTLS).
 - **Zero-Leak Topic Trie**: Full `+`/`#` wildcard matching (stack-based `TopicSpan` avoiding per-call `List[String]` allocations), MQTT-4.7.2-1 `$SYS` isolation, per-client dedup upgrading QoS, and automatic empty-branch pruning on unsubscribe/disconnect.
 - **Deterministic Will & Takeover Handling**: Atomic per-session `suppressWill` guarantees clean `DISCONNECT` and same-`ClientId` takeover never fire stale Wills (`--race` clean).
 
 ## Comparison vs Mosquitto
 
-| Dimension | `smart-mqtt` (0.1.4) | Mosquitto |
+| Dimension | `smart-mqtt` (0.1.6) | Mosquitto |
 |---|---|---|
 | Runtime / Deps | 100% Pure Lin, static single binary | C + optional OpenSSL / libwebsockets |
 | Embeddable in-process | Native (`Broker.New` + `PublishLocal`) | C library wrapper required |
@@ -33,7 +33,7 @@ Requires Lin `>=0.22.0`. Add to `lin.toml`:
 
 ```toml
 [dependencies]
-smart_mqtt = { pkg = "lin-community/smart-mqtt", version = "^0.1.4" }
+smart_mqtt = { pkg = "lin-community/smart-mqtt", version = "^0.1.6" }
 ```
 
 Or build the standalone CLI binary:
@@ -96,12 +96,12 @@ pub fun Main() {
 
 ## Benchmarks
 
-Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `lin bench --opt speed --samples 5 --time 200ms .`):
+Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0`, `lin bench --opt speed --time 100ms --samples 3 .`):
 
-| Benchmark | 0.1.3 | 0.1.4 | Speedup | B/op | allocs/op |
-|---|---:|---:|---:|---:|---:|
-| `BenchTopicTrieMatch10K` | 827.9 ns | **324.4 ns** | **2.55x** | 48 B | 1 |
-| `BenchBrokerBroadcastQoS0_100` | 44.9 us (2.12 GB/s) | **22.6 us (4.23 GB/s)** | **1.99x** | 1.4 KB | 4 |
+| Benchmark | 0.1.6 Median | Throughput | B/op | allocs/op |
+|---|---:|---:|---:|---:|
+| `BenchTopicTrieMatch10K` | **308.7 ns** | - | 48 B | 1 |
+| `BenchBrokerBroadcastQoS0_100` | **22.5 us** | **4.24 GB/s** | 1.3 KB | 4 |
 
 ## License
 

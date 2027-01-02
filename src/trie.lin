@@ -25,30 +25,40 @@ pub fun SplitTopicLevels(topic: String) -> List[String] {
 	levels
 }
 
+@Cold
+fun InvalidTopicErr(msg: String) -> BrokerError {
+	BrokerError.InvalidTopic(msg)
+}
+
+@Cold
+fun TopicLimitErr(msg: String) -> BrokerError {
+	BrokerError.LimitExceeded(msg)
+}
+
 /// Validates an MQTT Publish Topic Name (no wildcards `+`/`#`, no NUL, bounded size & depth).
 pub fun ValidateTopicName(topic: String, maxBytes: I64, maxLevels: I64) -> Unit ! BrokerError {
 	let bs = topic.Bytes()
 	let n = bs.Len()
 	if n == 0 {
-		return .Err(BrokerError.InvalidTopic("topic name must not be empty"))
+		return .Err(InvalidTopicErr("topic name must not be empty"))
 	}
 	if maxBytes > 0 && n > maxBytes {
-		return .Err(BrokerError.LimitExceeded("topic name exceeds maxTopicBytes"))
+		return .Err(TopicLimitErr("topic name exceeds maxTopicBytes"))
 	}
 	var levels: I64 = 1
 	var i: I64 = 0
 	for i < n {
 		let b = bs[i]
 		if b == 0u8 {
-			return .Err(BrokerError.InvalidTopic("topic name must not contain NUL byte"))
+			return .Err(InvalidTopicErr("topic name must not contain NUL byte"))
 		}
 		if b == b'+' || b == b'#' {
-			return .Err(BrokerError.InvalidTopic("publish topic name must not contain wildcards"))
+			return .Err(InvalidTopicErr("publish topic name must not contain wildcards"))
 		}
 		if b == b'/' {
 			levels += 1
 			if maxLevels > 0 && levels > maxLevels {
-				return .Err(BrokerError.LimitExceeded("topic name exceeds maxTopicLevels"))
+				return .Err(TopicLimitErr("topic name exceeds maxTopicLevels"))
 			}
 		}
 		i += 1
@@ -275,18 +285,16 @@ def MatchCollector {
 	}
 }
 
-fun MatchNodeRaw(
+fun MatchNodeChild(
 	node: ^TrieNode,
 	topic: String,
 	raw: Slice[U8],
 	pos: I64,
 	n: I64,
-	atRoot: Bool,
 	done: Bool,
 	var col: MatchCollector,
 ) {
-	let isSysAtRoot = atRoot && pos < n && raw[pos] == b'$'
-	if !isSysAtRoot && (*node).multiSubs.Len() > 0 {
+	if (*node).multiSubs.Len() > 0 {
 		col.AddMap((*node).multiSubs)
 	}
 	if done {
@@ -295,24 +303,29 @@ fun MatchNodeRaw(
 		}
 		return
 	}
+	let hasChildren = (*node).children.Len() > 0
+	let singleOpt = (*node).singleWild
+	let hasWild = match singleOpt {
+		.Some(_) => true
+		.None => false
+	}
+	if !hasChildren && !hasWild {
+		return
+	}
 	var segEnd = pos
 	for segEnd < n && raw[segEnd] != b'/' {
 		segEnd += 1
 	}
 	let nextDone = segEnd >= n
 	let nextPos = if nextDone { n } else { segEnd + 1 }
-	if (*node).children.Len() > 0 {
+	if hasChildren {
 		let seg = topic.Slice(pos, segEnd)
-		match (*node).children.Get(seg) {
-			.Some(child) => MatchNodeRaw(child, topic, raw, nextPos, n, false, nextDone, var col)
-			.None => {}
+		if let .Some(child) = (*node).children.Get(seg) {
+			MatchNodeChild(child, topic, raw, nextPos, n, nextDone, var col)
 		}
 	}
-	if !isSysAtRoot {
-		match (*node).singleWild {
-			.Some(wild) => MatchNodeRaw(wild, topic, raw, nextPos, n, false, nextDone, var col)
-			.None => {}
-		}
+	if let .Some(wild) = singleOpt {
+		MatchNodeChild(wild, topic, raw, nextPos, n, nextDone, var col)
 	}
 }
 
@@ -487,9 +500,31 @@ def TopicTrie {
 			if (*st).subCount == 0 {
 				return []
 			}
+			let root = (*st).root
 			let raw = topic.Bytes()
+			let n = raw.Len()
+			let isSys = n > 0 && raw[0] == b'$'
 			var col = MatchCollector{ first: .None; merged: .None }
-			MatchNodeRaw((*st).root, topic, raw, 0, raw.Len(), true, false, var col)
+			if !isSys && (*root).multiSubs.Len() > 0 {
+				col.AddMap((*root).multiSubs)
+			}
+			var segEnd: I64 = 0
+			for segEnd < n && raw[segEnd] != b'/' {
+				segEnd += 1
+			}
+			let nextDone = segEnd >= n
+			let nextPos = if nextDone { n } else { segEnd + 1 }
+			if (*root).children.Len() > 0 {
+				let seg = topic.Slice(0, segEnd)
+				if let .Some(child) = (*root).children.Get(seg) {
+					MatchNodeChild(child, topic, raw, nextPos, n, nextDone, var col)
+				}
+			}
+			if !isSys {
+				if let .Some(wild) = (*root).singleWild {
+					MatchNodeChild(wild, topic, raw, nextPos, n, nextDone, var col)
+				}
+			}
 			col.IntoList()
 		}
 	}
